@@ -1,0 +1,1 @@
+{"name":"diwan-independent","private":true,"type":"module","license":"GPL-3.0-only","scripts":{"build":"node build.mjs --plugin-only"},"dependencies":{"diff":"8.0.4"},"devDependencies":{"esbuild":"0.28.2"}}

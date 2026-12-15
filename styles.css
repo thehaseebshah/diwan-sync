@@ -1,0 +1,71 @@
+/* Sidebar styles adapted from Recent Files 1.7.9. */
+[data-type="diwan-recent-files"] .recent-files-file .tree-item-spacer {
+  flex-grow: 1;
+}
+[data-type="diwan-recent-files"] .recent-files-title {
+  justify-content: flex-start;
+  align-items: unset;
+}
+[data-type="diwan-recent-files"] .recent-files-file-delete {
+  justify-content: right;
+  display: none;
+}
+[data-type="diwan-recent-files"]
+  .recent-files-title:hover
+  .recent-files-file-delete {
+  display: flex;
+  cursor: var(--cursor);
+}
+[data-type="diwan-recent-files"] .recent-files-file-delete:hover {
+  color: var(--nav-item-color-hover);
+}
+.is-mobile button.diwan-mobile-sync {
+  position: fixed;
+  right: calc(8px + env(safe-area-inset-right, 0px));
+  bottom: calc(
+    6px +
+      max(
+        calc(60px + env(safe-area-inset-bottom, 0px)),
+        var(--diwan-toolbar-offset, 0px)
+      )
+  );
+  z-index: var(--layer-cover, 5);
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  border-radius: 50%;
+  background: var(--background-primary);
+  color: var(--text-muted);
+}
+
+.diwan-mobile-sync .svg-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.diwan-mobile-sync[data-sync-state="attention"]::after {
+  content: "";
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-orange);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .diwan-mobile-sync[data-sync-state="active"] .svg-icon {
+    animation: diwan-sync-rotate 2s linear infinite;
+  }
+}
+
+@keyframes diwan-sync-rotate {
+  to {
+    transform: rotate(360deg);
+  }
+}

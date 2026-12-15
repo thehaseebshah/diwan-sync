@@ -1,0 +1,7 @@
+{
+    "name": "rozgo-editor",
+    "version": "0.10.1",
+    "license": "MIT",
+    "main": "editor.cjs",
+    "types": "editor.d.cts"
+}

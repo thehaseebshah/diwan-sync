@@ -1,0 +1,432 @@
+import { mergeSiblings } from "./merge.ts";
+import { maxFile } from "./core.ts";
+import { checkPath, type vault, type Write } from "./core.ts";
+import { fingerprint, type Row, type Service } from "./remote.ts";
+type Client = Awaited<ReturnType<typeof vault>>;
+export type Head = { row: Row; path: string; deleted: boolean };
+export type Base = { path: string; hash: string; revision: string };
+export type Pending = { write: Write; base: Base | null };
+export type State = {
+  cursor: number;
+  heads: Map<string, Head[]>;
+  local: Map<string, Base>;
+  pending?: Pending;
+  applying?: { file: string; previous?: Base; next: Base | null };
+};
+export const empty = (): State => ({
+  cursor: 0,
+  heads: new Map(),
+  local: new Map(),
+});
+export type Disk = {
+  list(): string[];
+  modified?(path: string): number;
+  unchanged?(path: string, hash: string): boolean;
+  tooLarge?(path: string): boolean;
+  read(path: string): Promise<Uint8Array | null>;
+  replace(
+    path: string,
+    previous: string | null,
+    data: Uint8Array | null,
+  ): Promise<void>;
+};
+export const canonical = (s: string) => s.normalize("NFC").toLowerCase();
+export { maxFile } from "./core.ts";
+
+export async function pull(
+  client: Client,
+  remote: Service,
+  state: State,
+  checkpoint?: Checkpoint,
+) {
+  let saved = state.cursor;
+  // Publish a page to the local index only after every revision checksum matches.
+  for (;;) {
+    const rows = await remote
+      .page("changes", state.cursor)
+      .catch(async (error) => {
+        if (saved !== state.cursor) await checkpoint?.(state);
+        throw error;
+      });
+    const changes: Head[] = [];
+    let cursor = state.cursor;
+    for (const row of rows) {
+      if (row.seq !== cursor + 1) throw Error("Gap in revision history");
+      const m = await client.metadata(row);
+      changes.push({ row, path: m.path, deleted: m.blocks === null });
+      cursor = row.seq;
+    }
+    for (const h of changes) {
+      const { file, parents } = h.row;
+      const previous = state.heads.get(file) ?? [];
+      state.heads.set(file, [
+        ...previous.filter((p) => !parents.includes(p.row.id)),
+        h,
+      ]);
+    }
+    state.cursor = cursor;
+    if (rows.length < 64) break;
+    if (state.cursor - saved >= 512) {
+      await checkpoint?.(state);
+      saved = state.cursor;
+    }
+  }
+}
+
+export type Checkpoint = (state: State, file?: string) => Promise<void>;
+export async function sync(
+  client: Client,
+  remote: Service,
+  disk: Disk,
+  state: State,
+  save: Checkpoint,
+  approve: (
+    direction: "upload" | "download",
+    paths: string[],
+  ) => Promise<boolean> = async () => false,
+  progress?: (done: number, total: number) => void,
+) {
+  const issues = new Set<string>();
+  const conflicts = new Set<string>();
+  async function finish() {
+    const pending = state.pending;
+    if (!pending) return;
+    const file = pending.write.revision.file;
+    await client.push(remote, pending.write);
+    if (pending.base) state.local.set(file, pending.base);
+    else state.local.delete(file);
+    state.pending = undefined;
+    await save(state, file);
+  }
+  if (state.applying) {
+    const { file, previous, next } = state.applying;
+    const oldGone =
+      !previous ||
+      previous.path === next?.path ||
+      (await disk.read(previous.path)) === null;
+    const after = next ? await disk.read(next.path) : null;
+    if (
+      oldGone &&
+      (!next || (after && (await fingerprint(after)) === next.hash))
+    ) {
+      if (next) state.local.set(file, next);
+      else state.local.delete(file);
+    }
+    state.applying = undefined;
+    await save(state, file);
+  }
+  await finish();
+  await pull(client, remote, state, save);
+  await save(state);
+  const files = new Map<string, string>();
+  for (const path of disk.list()) {
+    checkPath(path);
+    if (files.has(canonical(path)))
+      throw Error("Case or Unicode collision: " + path);
+    files.set(canonical(path), path);
+  }
+  const owners = new Map<string, string>();
+  const collisions = new Set<string>();
+  function claim(file: string, path: string) {
+    const k = canonical(path),
+      other = owners.get(k);
+    if (other && other !== file) {
+      collisions.add(file);
+      collisions.add(other);
+      issues.add("Path collision: " + path);
+    }
+    owners.set(k, file);
+  }
+  for (const [file, heads] of state.heads)
+    for (const h of heads) if (!h.deleted) claim(file, h.path);
+  for (const [file, b] of state.local) claim(file, b.path);
+  const missing = new Map<string, string[]>();
+  for (const [file, b] of state.local)
+    if (!files.has(canonical(b.path))) {
+      missing.set(b.hash, [...(missing.get(b.hash) ?? []), file]);
+    }
+  const renamed = new Map<string, string>();
+  const extras = new Map<string, string[]>();
+  async function load(path: string) {
+    const data = await disk.read(path);
+    if (!data) throw Error("Vault changed during scan. Retry sync.");
+    if (data.length > maxFile) throw Error("File exceeds 96 MiB: " + path);
+    return data;
+  }
+  const skipped = new Set<string>();
+  for (const [k, path] of files)
+    if (disk.tooLarge?.(path)) {
+      skipped.add(k);
+      issues.add("Over 96 MiB, skipped: " + path);
+    }
+  for (const [k, path] of files)
+    if (missing.size && !owners.has(k) && !skipped.has(k)) {
+      const hash = await fingerprint(await load(path));
+      extras.set(hash, [...(extras.get(hash) ?? []), path]);
+    }
+  for (const [hash, paths] of extras) {
+    const ids = missing.get(hash);
+    if (ids?.length === 1 && paths.length === 1) {
+      renamed.set(ids[0]!, paths[0]!);
+      claim(ids[0]!, paths[0]!);
+    }
+  }
+  const deletions = [...state.local].filter(
+    ([file, b]) => !files.has(canonical(b.path)) && !renamed.has(file),
+  );
+  const allowDelete =
+    deletions.length > 0 &&
+    (await approve(
+      "upload",
+      deletions.map(([, b]) => b.path),
+    ));
+  const removals = [...state.local].filter(([file]) => {
+    const heads = state.heads.get(file);
+    return heads?.length === 1 && heads[0]!.deleted;
+  });
+  const allowTrash =
+    removals.length > 0 &&
+    (await approve(
+      "download",
+      removals.map(([, b]) => b.path),
+    ));
+  async function publish(
+    file: string,
+    base: Base | undefined,
+    path: string,
+    data: Uint8Array | null,
+  ) {
+    const write = await client.prepare(
+      file,
+      base ? [base.revision] : [],
+      path,
+      data,
+    );
+    state.pending = {
+      write,
+      base: data
+        ? { path, revision: write.revision.id, hash: await fingerprint(data) }
+        : null,
+    };
+    await save(state, file);
+    await finish();
+  }
+  const fresh = [...files].filter(([k]) => !owners.has(k) && !skipped.has(k));
+  const total = state.heads.size + fresh.length;
+  let processed = 0;
+  function tick() {
+    if (processed % 20 === 0) progress?.(processed, total);
+    processed++;
+  }
+  // A mobile app may be suspended partway through a scan. Prioritize
+  // new or changed heads before rechecking unchanged local revisions.
+  const downloads = [],
+    incomingFirst = [],
+    settled = [];
+  for (const entry of state.heads) {
+    const [file, heads] = entry;
+    const base = state.local.get(file);
+    if (heads.length === 1 && base?.revision === heads[0]!.row.id)
+      settled.push(entry);
+    else if (
+      !base &&
+      heads.length === 1 &&
+      !heads[0]!.deleted &&
+      !files.has(canonical(heads[0]!.path))
+    )
+      downloads.push(entry);
+    else incomingFirst.push(entry);
+  }
+  // Timestamps affect scheduling only. A timestamp never proves file equality.
+  const modified = disk.modified;
+  if (modified) {
+    const times = new Map(
+      settled.map(([key, heads]) => [key, modified(heads[0]!.path)]),
+    );
+    settled.sort(([a], [b]) => times.get(b)! - times.get(a)!);
+  }
+  for (const [file, heads] of [...downloads, ...incomingFirst, ...settled]) {
+    tick();
+    if (collisions.has(file)) continue;
+    const base = state.local.get(file);
+    const head = heads[0]!;
+    const path = base
+      ? (renamed.get(file) ?? files.get(canonical(base.path)))
+      : files.get(canonical(head.path));
+    if (path && skipped.has(canonical(path))) continue;
+    if (
+      base &&
+      heads.length === 1 &&
+      head.row.id === base.revision &&
+      path === base.path &&
+      disk.unchanged?.(path, base.hash)
+    )
+      continue;
+    if (!base && head.deleted && heads.length === 1) continue;
+    const data = path ? await load(path) : null;
+    const hash = data ? await fingerprint(data) : null;
+    if (heads.length > 1) {
+      conflicts.add(file);
+      continue;
+    }
+    if (base && !data && !head.deleted && !allowDelete) {
+      issues.add("Deletion pending: " + base.path);
+      continue;
+    }
+    if (
+      base &&
+      (hash !== base.hash || path !== base.path) &&
+      !(head.deleted && !data)
+    ) {
+      // Never claim an unseen remote edit as a parent of an offline write.
+      if (!data && (await disk.read(base.path)) !== null)
+        throw Error("File reappeared during sync");
+      await publish(file, base, path ?? base.path, data);
+      if (base.revision !== head.row.id) conflicts.add(file);
+      continue;
+    }
+    if (head.deleted) {
+      if (!base) continue;
+      if (data) {
+        if (!allowTrash) {
+          issues.add("Deletion pending: " + base.path);
+          continue;
+        }
+        state.applying = { file, previous: base, next: null };
+        await save(state, file);
+        await disk.replace(base.path, base.hash, null);
+        state.applying = undefined;
+      }
+      state.local.delete(file);
+      await save(state, file);
+      continue;
+    }
+    if (base?.revision === head.row.id) continue;
+    // Adopt an existing copy only after verifying every ordered block locally.
+    if (
+      !base &&
+      path === head.path &&
+      data &&
+      hash &&
+      (await client.matches(head.row, data))
+    ) {
+      state.local.set(file, { path, hash, revision: head.row.id });
+      await save(state, file);
+      continue;
+    }
+    const incoming = await client.read(remote, head.row);
+    if (!incoming) throw Error("Expected file");
+    const next = await fingerprint(incoming);
+    if (!base && data && (hash !== next || path !== head.path)) {
+      issues.add("Different local copy: " + path);
+      continue;
+    }
+    const nextBase = { path: head.path, hash: next, revision: head.row.id };
+    async function intend() {
+      state.applying = { file, previous: base, next: nextBase };
+      await save(state, file);
+    }
+    if (base && base.path !== head.path) {
+      // Copy before removal. Resume after interruption only for identical content.
+      if (canonical(base.path) === canonical(head.path)) {
+        issues.add("Case-only rename: " + head.path);
+        continue;
+      }
+      const existing = await disk.read(head.path);
+      if (existing && (await fingerprint(existing)) !== next) {
+        issues.add("Rename blocked: " + head.path);
+        continue;
+      }
+      await intend();
+      if (!existing) await disk.replace(head.path, null, incoming);
+      await disk.replace(base.path, base.hash, null);
+    } else if (next !== hash) {
+      await intend();
+      await disk.replace(head.path, hash, incoming);
+    }
+    state.applying = undefined;
+    state.local.set(file, {
+      path: head.path,
+      hash: next,
+      revision: head.row.id,
+    });
+    await save(state, file);
+  }
+  for (const [, path] of fresh) {
+    tick();
+    await publish(crypto.randomUUID(), undefined, path, await load(path));
+  }
+  progress?.(total, total);
+  const cursorBeforeRefresh = state.cursor;
+  await pull(client, remote, state, save);
+  await save(state);
+  // Resolve only after both source revisions are safely in history. Another
+  // device racing this merge cannot overwrite an unseen revision.
+  for (const file of conflicts) {
+    const pair = state.heads.get(file) ?? [],
+      [a, b] = pair;
+    const base = state.local.get(file);
+    if (
+      pair.length !== 2 ||
+      !a ||
+      !b ||
+      a.deleted ||
+      b.deleted ||
+      a.path !== b.path ||
+      !base ||
+      base.path !== a.path ||
+      !pair.some((h) => h.row.id === base.revision)
+    )
+      continue;
+    const local = await disk.read(base.path);
+    if (!local || (await fingerprint(local)) !== base.hash) continue;
+    const merged = await mergeSiblings(client, remote, a.path, a.row, b.row);
+    if (!merged) continue;
+    const write = await client.prepare(
+      file,
+      [a.row.id, b.row.id],
+      a.path,
+      merged,
+      true,
+    );
+    // Keep the old local base until the checked disk replacement succeeds.
+    state.pending = { write, base };
+    await save(state, file);
+    await finish();
+    await pull(client, remote, state, save);
+    await save(state);
+    const latest = state.heads.get(file);
+    if (latest?.length !== 1 || latest[0]!.row.id !== write.revision.id)
+      continue;
+    const next = {
+      path: a.path,
+      hash: await fingerprint(merged),
+      revision: write.revision.id,
+    };
+    state.applying = { file, previous: base, next };
+    await save(state, file);
+    if (next.hash !== base.hash) await disk.replace(a.path, base.hash, merged);
+    state.applying = undefined;
+    state.local.set(file, next);
+    await save(state, file);
+  }
+  if (state.cursor !== cursorBeforeRefresh) {
+    for (const [file, heads] of state.heads) {
+      const h = heads[0]!;
+      if (
+        heads.length === 1 &&
+        h.row.seq > cursorBeforeRefresh &&
+        (h.deleted
+          ? state.local.has(file)
+          : state.local.get(file)?.revision !== h.row.id)
+      ) {
+        issues.add("Incoming changes waiting for the next sync");
+        break;
+      }
+    }
+  }
+  for (const heads of state.heads.values())
+    if (heads.length > 1)
+      issues.add("Review competing revisions: " + heads[0]!.path);
+  return [...issues];
+}

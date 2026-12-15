@@ -1,0 +1,9 @@
+{
+  "id": "diwan-independent",
+  "name": "Diwan",
+  "version": "0.7.0",
+  "minAppVersion": "1.11.4",
+  "isDesktopOnly": false,
+  "description": "Sync notes and attachments with your own Diwan server.",
+  "author": "Diwan contributors"
+}
