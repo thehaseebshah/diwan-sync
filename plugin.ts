@@ -1,7 +1,8 @@
+import { reviewNote } from "./publish.ts";
 import { automatic, reusable, type Stamp } from "./policy.ts";
 import { RozgoSuggest } from "./rozgo.ts";
 import { DiwanRecentFiles } from "./vendor/recent-files/recentFiles.ts";
-import { versions, restore } from "./history.ts";
+import { versions, restore, versionLabel, savedTime } from "./history.ts";
 import { pull } from "./sync.ts";
 import { portableDisk, logicalName, localName } from "./paths.ts";
 import { syncSettings } from "./settings.ts";
@@ -19,7 +20,13 @@ import {
 } from "obsidian";
 import { vault } from "./core.ts";
 import { checkpoint } from "./checkpoint.ts";
-import { remote, fingerprint, discover, type Transport } from "./remote.ts";
+import {
+  remote,
+  fingerprint,
+  openSession,
+  discover,
+  type Transport,
+} from "./remote.ts";
 import { maxFile, sync, type Disk } from "./sync.ts";
 
 declare const DIWAN_ORIGIN: string;
@@ -290,11 +297,31 @@ export default class Diwan extends Plugin {
     );
     this.addCommand({
       id: "review-active-note",
-      name: "Review active note for publishing",
+      name: "Publish or update this note",
       callback: () => void this.reviewActive(),
     });
+    this.addCommand({
+      id: "unpublish-active-note",
+      name: "Unpublish this note",
+      callback: () => void this.reviewActive(true),
+    });
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file) => {
+        if (
+          file instanceof TFile &&
+          file.extension.toLowerCase() === "md" &&
+          file === this.app.workspace.getActiveFile()
+        )
+          menu.addItem((item) =>
+            item
+              .setTitle("Publish with Diwan…")
+              .setIcon("globe")
+              .onClick(() => void this.reviewActive()),
+          );
+      }),
+    );
     for (const [id, name] of [
-      ["publish", "Review publishing and site settings"],
+      ["publish", "Bulk publishing and site settings in browser"],
       ["comments", "Manage comments"],
     ] as const)
       this.addCommand({
@@ -472,100 +499,115 @@ export default class Diwan extends Plugin {
       panel.empty();
       const current = list[0];
       if (!current) throw Error("No saved versions yet.");
-      panel.createEl("h3", { text: (await client.metadata(current)).path });
+      const title = (await client.metadata(current)).path;
+      panel.createEl("h3", { text: title.replace(/\.md$/i, "") }).dir = "auto";
       if (heads.length > 1)
         panel.createEl("p", {
           text: "Compare the current versions before choosing one. Earlier versions stay in history.",
         });
       const choices = panel.createDiv(),
         preview = panel.createDiv();
-      for (const row of list) {
+      for (const [index, row] of list.entries()) {
         const { blocks, path } = await client.metadata(row);
-        const label =
-          "Revision " + row.seq + (heads.includes(row.id) ? " · Current" : "");
+        const label = versionLabel(
+          index,
+          list.length,
+          heads.includes(row.id),
+          heads.length > 1,
+        );
+        const time = savedTime(row.savedAt);
         if (!blocks) {
-          choices.createEl("p", { text: label + " · Deleted" });
+          choices.createEl("p", {
+            text: [label, "Deleted", time].filter(Boolean).join(" · "),
+          });
           continue;
         }
-        new Setting(choices).setName(label).addButton((b) =>
-          b.setButtonText("Review").onClick(
-            action(async () => {
-              const bytes = await client.read(api, row);
-              if (!bytes) return;
-              preview.empty();
-              preview.createEl("h4", { text: label + " · " + path });
-              if (/\.md$/i.test(path)) {
-                const pre = preview.createEl("pre", {
-                  text: new TextDecoder().decode(bytes),
-                });
-                pre.dir = "auto";
-                pre.style.whiteSpace = "pre-wrap";
-                pre.style.maxHeight = "32vh";
-                pre.style.overflow = "auto";
-              } else preview.createEl("p", { text: bytes.length + " bytes" });
-              if (heads.length !== 1 || heads[0] !== row.id) {
-                const confirm = new Setting(preview).setDesc(
-                  "Save this version as the current copy. Existing revisions will remain available.",
-                );
-                confirm.addButton((b) =>
-                  b
-                    .setButtonText(
-                      heads.length > 1 ? "Use this version" : "Restore version",
-                    )
-                    .setCta()
-                    .onClick(
-                      action(async () => {
-                        if (
-                          this.running ||
-                          this.stopped ||
-                          this.profile?.id !== id
-                        )
-                          throw Error("Wait for sync to finish and try again.");
-                        b.setDisabled(true);
-                        try {
-                          const physical = this.portableNames
-                            ? localName(path)
-                            : path;
-                          const existing =
-                            this.app.vault.getAbstractFileByPath(physical);
-                          const check = await checkpoint(id);
+        new Setting(choices)
+          .setName(label)
+          .setDesc(time)
+          .addButton((b) =>
+            b.setButtonText("Preview").onClick(
+              action(async () => {
+                const bytes = await client.read(api, row);
+                if (!bytes) return;
+                preview.empty();
+                preview.createEl("h4", { text: label + " · " + path });
+                if (/\.md$/i.test(path)) {
+                  const pre = preview.createEl("pre", {
+                    text: new TextDecoder().decode(bytes),
+                  });
+                  pre.dir = "auto";
+                  pre.style.whiteSpace = "pre-wrap";
+                  pre.style.maxHeight = "32vh";
+                  pre.style.overflow = "auto";
+                } else preview.createEl("p", { text: bytes.length + " bytes" });
+                if (heads.length !== 1 || heads[0] !== row.id) {
+                  const confirm = new Setting(preview).setDesc(
+                    "Save this version as the current copy. Earlier versions will stay in history.",
+                  );
+                  confirm.addButton((b) =>
+                    b
+                      .setButtonText(
+                        heads.length > 1
+                          ? "Use this version"
+                          : "Restore version",
+                      )
+                      .setCta()
+                      .onClick(
+                        action(async () => {
+                          if (
+                            this.running ||
+                            this.stopped ||
+                            this.profile?.id !== id
+                          )
+                            throw Error(
+                              "Wait for sync to finish and try again.",
+                            );
+                          b.setDisabled(true);
                           try {
-                            const base = check.state.local.get(file);
-                            if (existing && (!base || base.path !== path))
-                              throw Error(
-                                "Another file uses this path. Rename it first.",
-                              );
-                            if (base) {
-                              const data = await this.disk().read(
-                                this.portableNames
-                                  ? localName(base.path)
-                                  : base.path,
-                              );
-                              if (
-                                data &&
-                                (await fingerprint(data)) !== base.hash
-                              )
+                            const physical = this.portableNames
+                              ? localName(path)
+                              : path;
+                            const existing =
+                              this.app.vault.getAbstractFileByPath(physical);
+                            const check = await checkpoint(id);
+                            try {
+                              const base = check.state.local.get(file);
+                              if (existing && (!base || base.path !== path))
                                 throw Error(
-                                  "There are unsynced local edits. Save a copy first.",
+                                  "Another file uses this path. Rename it first.",
                                 );
+                              if (base) {
+                                const data = await this.disk().read(
+                                  this.portableNames
+                                    ? localName(base.path)
+                                    : base.path,
+                                );
+                                if (
+                                  data &&
+                                  (await fingerprint(data)) !== base.hash
+                                )
+                                  throw Error(
+                                    "There are unsynced local edits. Save a copy first.",
+                                  );
+                              }
+                            } finally {
+                              check.close();
                             }
+                            await restore(client, api, row, heads);
+                            dialog.close();
+                            await this.run(true);
                           } finally {
-                            check.close();
+                            b.setDisabled(false);
                           }
-                          await restore(client, api, row, heads);
-                          dialog.close();
-                          await this.run(true);
-                        } finally {
-                          b.setDisabled(false);
-                        }
-                      }),
-                    ),
-                );
-              }
-              preview.scrollIntoView({ block: "nearest" });
-            }),
-          ),
-        );
+                        }),
+                      ),
+                  );
+                }
+                preview.scrollIntoView({ block: "nearest" });
+              }),
+            ),
+          );
       }
     };
     try {
@@ -604,43 +646,106 @@ export default class Diwan extends Plugin {
         new Setting(panel)
           .setName(hs[0]!.path)
           .addButton((b) =>
-            b.setButtonText("Review").onClick(action(() => show(file))),
+            b.setButtonText("Preview").onClick(action(() => show(file))),
           );
     } catch (e) {
       dialog.close();
       report(e);
     }
   }
-  async reviewActive() {
+  async reviewActive(remove = false) {
     const file = this.app.workspace.getActiveFile();
-    if (!file || file.extension.toLowerCase() !== "md" || !this.profile) {
+    const profile = this.profile;
+    if (!file || file.extension.toLowerCase() !== "md" || !profile) {
       new Notice("Connect Diwan and open a Markdown note first.");
       return;
     }
-    const profile = this.profile;
-    const store = await checkpoint(profile.id);
+    const dialog = new Modal(this.app),
+      body = dialog.contentEl;
+    dialog.setTitle(remove ? "Unpublish note" : "Publish note");
+    body.createEl("p", { text: "Preparing a preview…" });
+    dialog.open();
+    const message = (err: unknown) =>
+      err instanceof Error ? err.message : "Could not prepare publication.";
     try {
-      const match = [...store.state.local.entries()].find(
-        ([, b]) =>
-          b.path === (this.portableNames ? logicalName(file.path) : file.path),
+      const token = this.app.secretStorage.getSecret(
+        "diwan-token-" + profile.id,
       );
-      if (
-        !match ||
-        match[1].hash !==
-          (await fingerprint(
-            new Uint8Array(await this.app.vault.readBinary(file)),
-          ))
-      ) {
-        new Notice("Sync this revision before opening the publishing review.");
-        return;
-      }
-      window.open(
-        profile.origin + "/#publish=" + match[0] + "." + match[1].revision,
-        "_blank",
-        "noopener,noreferrer",
-      );
-    } finally {
+      if (!token) throw Error("Sign in to Diwan first.");
+      const session = await openSession(profile.origin, token, transport);
+      if (!session.canPublish || session.scope !== profile.scope)
+        throw Error("Publishing requires a connected owner account.");
+      const api = remote(profile.origin, token, profile.scope, transport);
+      const client = await vault();
+      const store = await checkpoint(profile.id);
+      const state = store.state;
       store.close();
+      const path = this.portableNames ? logicalName(file.path) : file.path;
+      const match = [...state.local.entries()].find(([, b]) => b.path === path);
+      if (!match) throw Error("Sync this note first.");
+      const check = async () => {
+        if (
+          this.stopped ||
+          this.profile?.id !== profile.id ||
+          (this.portableNames ? logicalName(file.path) : file.path) !== path ||
+          match[1].hash !==
+            (await fingerprint(
+              new Uint8Array(await this.app.vault.readBinary(file)),
+            ))
+        )
+          throw Error("The note changed. Sync and review it again.");
+      };
+      await check();
+      await pull(client, api, state);
+      const plan = await reviewNote(
+        api,
+        client,
+        session,
+        [...state.heads.values()].flat(),
+        match[0] + "." + match[1].revision,
+        remove,
+      );
+      body.empty();
+      body.createEl("p", {
+        text: remove
+          ? "Remove this note from " + session.publicOrigin + "?"
+          : "Anyone can read this copy on " + session.publicOrigin + ".",
+      });
+      const list = body.createEl("ul");
+      for (const line of plan.review)
+        list.createEl("li", { text: line }).dir = "auto";
+      if (!remove) {
+        const preview = body.createEl("pre", { text: plan.source });
+        preview.dir = "auto";
+        preview.style.cssText =
+          "white-space:pre-wrap;max-height:36vh;overflow:auto";
+      }
+      const status = body.createEl("p");
+      new Setting(body)
+        .addButton((b) =>
+          b.setButtonText("Cancel").onClick(() => dialog.close()),
+        )
+        .addButton((b) =>
+          b
+            .setButtonText(remove ? "Unpublish" : "Publish")
+            .setCta()
+            .onClick(async () => {
+              b.setDisabled(true);
+              status.setText("Updating the site…");
+              try {
+                await check();
+                if (!body.isConnected) return;
+                await plan.commit();
+                dialog.close();
+                new Notice(remove ? "Note unpublished." : "Note published.");
+              } catch (err) {
+                status.setText(message(err));
+              }
+            }),
+        );
+    } catch (err) {
+      body.empty();
+      body.createEl("p", { text: message(err) });
     }
   }
   disk(stamps = new Map<string, Stamp>()): Disk {

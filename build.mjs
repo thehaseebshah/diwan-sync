@@ -17,6 +17,20 @@ await copyFile("styles.css", plugin + "/styles.css");
 const notices = await Promise.all(
   [
     "node_modules/diff/LICENSE",
+    "node_modules/@sindresorhus/slugify/license",
+    "node_modules/@sindresorhus/transliterate/license",
+    "node_modules/@sindresorhus/transliterate/node_modules/escape-string-regexp/license",
+    "node_modules/argparse/LICENSE",
+    "node_modules/entities/LICENSE",
+    "node_modules/escape-string-regexp/license",
+    "node_modules/linkify-it/LICENSE",
+    "node_modules/lodash.deburr/LICENSE",
+    "node_modules/markdown-it/LICENSE",
+    "node_modules/markdown-it-footnote/LICENSE",
+    "node_modules/mdurl/LICENSE",
+    "node_modules/punycode.js/LICENSE-MIT.txt",
+    "node_modules/uc.micro/LICENSE.txt",
+
     "vendor/recent-files/LICENSE",
     "vendor/rozgo-editor/LICENSE",
     "vendor/diwan-adapters-LICENSE",
@@ -51,4 +65,39 @@ for (const [input, outfile] of [
     format: input === "plugin" ? "cjs" : "esm",
     target: "es2022",
   });
+}
+if (pluginOnly) process.exit(0);
+await copyFile(
+  "../../packages/web/icons/notebook.ico",
+  "dist/site/notebook.ico",
+);
+await mkdir("dist/site/fonts", { recursive: true });
+for (const weight of [400, 600]) {
+  await copyFile(
+    `node_modules/@fontsource/noto-nastaliq-urdu/files/noto-nastaliq-urdu-arabic-${weight}-normal.woff2`,
+    `dist/site/fonts/nastaliq-${weight}.woff2`,
+  );
+}
+await cp("../../packages/web/site-diagram", "dist/site/site/diagram", {
+  recursive: true,
+});
+await copyFile(
+  "node_modules/mermaid/dist/mermaid.min.js",
+  "dist/site/site/diagram/mermaid.js",
+);
+await copyFile(
+  "../../packages/web/icons/site.ico",
+  "dist/site/site/favicon.ico",
+);
+await copyFile(
+  "../../packages/web/icons/site-180.png",
+  "dist/site/site/apple-touch-icon.png",
+);
+
+// Preserve notices alongside the distributed font and diagram assets.
+for (const [pkg, target] of [
+  ["@fontsource/noto-nastaliq-urdu", "fonts/OFL.txt"],
+  ["mermaid", "site/diagram/mermaid-license.txt"],
+]) {
+  await copyFile("node_modules/" + pkg + "/LICENSE", "dist/site/" + target);
 }

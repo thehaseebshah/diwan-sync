@@ -1,6 +1,44 @@
 import { pages, type Row, type Service } from "./remote.ts";
 import type { vault } from "./core.ts";
 type Client = Awaited<ReturnType<typeof vault>>;
+// History is newest first. The relay sequence belongs to the whole vault.
+export function versionLabel(
+  index: number,
+  count: number,
+  current: boolean,
+  conflict: boolean,
+) {
+  const number = count - index;
+  if (current)
+    return conflict ? "Version " + number + " · Conflict" : "Current version";
+  if (number === 1) return "Original version";
+  if (!conflict && index === 1) return "Previous version";
+  return "Version " + number;
+}
+
+const dateFormat = new Intl.DateTimeFormat(undefined, {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+  hour: "numeric",
+  minute: "2-digit",
+  second: "2-digit",
+});
+export function savedTime(ms?: number | null, now = new Date()) {
+  if (!ms || !Number.isFinite(ms)) return "";
+  const date = new Date(ms);
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const label =
+    date.toDateString() === now.toDateString()
+      ? "Today"
+      : date.toDateString() === yesterday.toDateString()
+        ? "Yesterday"
+        : dateFormat.format(date);
+  return label + " · " + timeFormat.format(date);
+}
 export async function versions(client: Client, api: Service, file: string) {
   const list: Row[] = [],
     heads = new Set<string>();

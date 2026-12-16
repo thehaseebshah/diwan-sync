@@ -1,6 +1,6 @@
 import { readBatchSize } from "./core.ts";
 import type { Revision, Relay } from "./core.ts";
-export type Row = Revision & { seq: number };
+export type Row = Revision & { seq: number; savedAt?: number | null };
 export type Transport = (url: string, init: RequestInit) => Promise<Response>;
 import { keyBytes } from "./codec.ts";
 export * from "./codec.ts";
