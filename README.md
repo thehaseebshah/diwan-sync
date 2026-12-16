@@ -23,7 +23,7 @@ Settings sync is optional and can install code from other connected devices. Ena
 
 ## Build
 
-Use Node.js 24. Run `npm ci` then `npm run build`. Files are written to `dist/Knowledge/.obsidian/plugins/diwan-independent/`. See LICENSE and the generated NOTICE.txt for GPLv3 and third-party credits, including Recent Files, Rozgo and jsdiff.
+Use Node.js 24. Run `npm ci`, `npm run build` and `npm test`. Copy `main.js`, `manifest.json` and `styles.css` from the repository root into a test vault. The JavaScript bundle includes third-party license notices. See [CONTRIBUTING.md](CONTRIBUTING.md) for release verification and [LICENSE](LICENSE) for the GPLv3 terms.
 
 ## Publishing and history
 
