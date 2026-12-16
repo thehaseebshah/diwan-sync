@@ -12,7 +12,8 @@ export function reusable(
     stamp.mtime === stat.mtime &&
     stamp.size === stat.size &&
     now >= stamp.at &&
-    now - stamp.at < 86400000
+    // Stagger integrity reads over hours 4–6 using the content digest.
+    now - stamp.at < (240 + (parseInt(hash.slice(0, 4), 16) % 120 || 0)) * 60000
   );
 }
 export function automatic(

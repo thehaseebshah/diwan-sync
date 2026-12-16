@@ -139,7 +139,57 @@ export async function sync(
   }
   for (const [file, heads] of state.heads)
     for (const h of heads) if (!h.deleted) claim(file, h.path);
-  for (const [file, b] of state.local) claim(file, b.path);
+  const removals = [...state.local].filter(([file]) => {
+    const heads = state.heads.get(file);
+    return heads?.length === 1 && heads[0]!.deleted;
+  });
+  const allowTrash =
+    removals.length > 0 &&
+    (await approve(
+      "download",
+      removals.map(([, b]) => b.path),
+    ));
+  async function retire(file: string, base: Base, present: boolean) {
+    if (present) {
+      state.applying = { file, previous: base, next: null };
+      await save(state, file);
+      await disk.replace(base.path, base.hash, null);
+      state.applying = undefined;
+    }
+    state.local.delete(file);
+    await save(state, file);
+  }
+  // A peer can delete a note and reuse its name while this device is offline.
+  // Retire the old identity only when the local copy is still exactly its base.
+  for (const [file, b] of state.local) {
+    const key = canonical(b.path),
+      owner = owners.get(key);
+    const old = state.heads.get(file),
+      replacement = owner && state.heads.get(owner);
+    if (
+      owner &&
+      !collisions.has(owner) &&
+      !state.local.has(owner) &&
+      old?.length === 1 &&
+      old[0]!.deleted &&
+      replacement &&
+      replacement.length === 1 &&
+      replacement[0]!.path === b.path &&
+      (!files.has(key) || (allowTrash && files.get(key) === b.path)) &&
+      !disk.tooLarge?.(b.path)
+    ) {
+      const data = await disk.read(b.path);
+      if (
+        (!data && !files.has(key)) ||
+        (data && allowTrash && (await fingerprint(data)) === b.hash)
+      ) {
+        await retire(file, b, !!data);
+        files.delete(key);
+        continue;
+      }
+    }
+    claim(file, b.path);
+  }
   const missing = new Map<string, string[]>();
   for (const [file, b] of state.local)
     if (!files.has(canonical(b.path))) {
@@ -179,16 +229,6 @@ export async function sync(
     (await approve(
       "upload",
       deletions.map(([, b]) => b.path),
-    ));
-  const removals = [...state.local].filter(([file]) => {
-    const heads = state.heads.get(file);
-    return heads?.length === 1 && heads[0]!.deleted;
-  });
-  const allowTrash =
-    removals.length > 0 &&
-    (await approve(
-      "download",
-      removals.map(([, b]) => b.path),
     ));
   async function publish(
     file: string,
@@ -287,18 +327,11 @@ export async function sync(
     }
     if (head.deleted) {
       if (!base) continue;
-      if (data) {
-        if (!allowTrash) {
-          issues.add("Deletion pending: " + base.path);
-          continue;
-        }
-        state.applying = { file, previous: base, next: null };
-        await save(state, file);
-        await disk.replace(base.path, base.hash, null);
-        state.applying = undefined;
+      if (data && !allowTrash) {
+        issues.add("Deletion pending: " + base.path);
+        continue;
       }
-      state.local.delete(file);
-      await save(state, file);
+      await retire(file, base, !!data);
       continue;
     }
     if (base?.revision === head.row.id) continue;
@@ -367,12 +400,10 @@ export async function sync(
       [a, b] = pair;
     const base = state.local.get(file);
     if (
-      pair.length !== 2 ||
       !a ||
       !b ||
-      a.deleted ||
-      b.deleted ||
-      a.path !== b.path ||
+      pair.length > 128 ||
+      pair.some((h) => h.deleted || h.path !== a.path) ||
       !base ||
       base.path !== a.path ||
       !pair.some((h) => h.row.id === base.revision)
@@ -380,11 +411,22 @@ export async function sync(
       continue;
     const local = await disk.read(base.path);
     if (!local || (await fingerprint(local)) !== base.hash) continue;
-    const merged = await mergeSiblings(client, remote, a.path, a.row, b.row);
+    // Identical heads need no ancestry search, including after an earlier merge.
+    let identical = true;
+    for (const h of pair)
+      if (!(await client.matches(h.row, local))) {
+        identical = false;
+        break;
+      }
+    const merged = identical
+      ? local
+      : pair.length === 2
+        ? await mergeSiblings(client, remote, a.path, a.row, b.row)
+        : undefined;
     if (!merged) continue;
     const write = await client.prepare(
       file,
-      [a.row.id, b.row.id],
+      pair.map((h) => h.row.id),
       a.path,
       merged,
       true,

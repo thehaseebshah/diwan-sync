@@ -237,6 +237,12 @@ export default class Diwan extends Plugin {
       window.visualViewport?.removeEventListener("resize", position);
     });
   }
+  private saveRemovals() {
+    if (this.profile)
+      this.app.saveLocalStorage("diwan-removed-" + this.profile.id, [
+        ...this.removed,
+      ]);
+  }
   async onload() {
     this.profile = (await this.loadData()) ?? undefined;
     if (this.profile && !this.profile.scope?.startsWith("managed-v2:")) {
@@ -244,6 +250,13 @@ export default class Diwan extends Plugin {
         "This vault uses an older storage format. Back it up and migrate it before connecting.",
       );
       return;
+    }
+    if (this.profile) {
+      const pending = this.app.loadLocalStorage(
+        "diwan-removed-" + this.profile.id,
+      );
+      if (Array.isArray(pending))
+        this.removed = new Set(pending.filter((p) => typeof p === "string"));
     }
     this.dates = new RozgoSuggest(this.app);
     this.registerEditorSuggest(this.dates);
@@ -357,19 +370,24 @@ export default class Diwan extends Plugin {
       this.registerEvent(v.on("rename", change));
       this.registerEvent(
         v.on("delete", (file) => {
-          if (file instanceof TFile && !this.running)
+          if (file instanceof TFile && this.profile) {
             this.removed.add(
               this.portableNames ? logicalName(file.path) : file.path,
             );
+            this.saveRemovals();
+          }
           change(file);
         }),
       );
       this.registerEvent(
         v.on("create", (file) => {
-          if (file instanceof TFile)
+          if (
+            file instanceof TFile &&
             this.removed.delete(
               this.portableNames ? logicalName(file.path) : file.path,
-            );
+            )
+          )
+            this.saveRemovals();
         }),
       );
       this.registerInterval(
@@ -842,7 +860,21 @@ export default class Diwan extends Plugin {
             (done, total) =>
               this.updateStatus("Diwan · " + done + " / " + total),
           );
-          this.removed.clear();
+          // Events received during a scan may still need the next pass.
+          if (this.removed.size) {
+            const tracked = new Set(
+              [...store.state.local.values()].map((b) => b.path),
+            );
+            for (const path of this.removed)
+              if (
+                !tracked.has(path) ||
+                this.app.vault.getFileByPath(
+                  this.portableNames ? localName(path) : path,
+                )
+              )
+                this.removed.delete(path);
+            this.saveRemovals();
+          }
           for (const path of store.stamps.keys())
             if (!this.app.vault.getFileByPath(path)) store.stamps.delete(path);
           await store.persist();

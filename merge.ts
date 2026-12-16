@@ -42,6 +42,23 @@ export function mergeMarkdown(
       a = changes(base, lines(left)),
       b = changes(base, lines(right));
     if (!a || !b) return;
+    // A diff can slide a deletion across identical neighbours. Combining
+    // two such diffs can silently undo one of the edits.
+    function ambiguous(edits: Edit[], other: Edit[]) {
+      return edits.some(({ start, end }) => {
+        if (start === end) return false;
+        let lo = start,
+          hi = end;
+        const width = end - start;
+        while (lo > 0 && base[lo - 1] === base[lo - 1 + width]) lo--;
+        while (hi < base.length && base[hi] === base[hi - width]) hi++;
+        return (
+          (lo !== start || hi !== end) &&
+          other.some((e) => e.start < hi && e.end >= lo)
+        );
+      });
+    }
+    if (ambiguous(a, b) || ambiguous(b, a)) return;
     const edits = [...a, ...b].sort(
       (x, y) => x.start - y.start || x.end - y.end,
     );
