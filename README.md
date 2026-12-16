@@ -11,7 +11,7 @@ GitHub handles sign-in through your browser. The configured server receives file
 ## Connect your vault
 
 1. Back up your files. Disable other sync engines for the same vault.
-2. Install and enable Diwan. For BRAT, add `thehaseebshah/diwan-independent` and select Latest. Existing installations keep their connection.
+2. Install and enable Diwan. For BRAT, add `thehaseebshah/diwan-sync` and select Latest. Existing installations keep their connection.
 3. In Diwan settings, enter your server address and sign in with GitHub. For the hosted service, use `https://diwan.haseebshah.com`.
 4. Let the first sync finish. On your next device, open an empty vault and connect with the same account.
 
