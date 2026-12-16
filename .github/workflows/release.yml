@@ -1,11 +1,19 @@
 name: Release Diwan
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
   push:
     tags: ['*.*.*']
 permissions:
   contents: read
 jobs:
   release:
+    env:
+      VERSION: ${{ inputs.tag || github.ref_name }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -15,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.VERSION }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -22,7 +31,7 @@ jobs:
           package-manager-cache: false
       - name: Check version and reproduce the bundle
         run: |
-          test "$GITHUB_REF_NAME" = "$(node -p 'require("./manifest.json").version')"
+          test "$VERSION" = "$(node -p 'require("./manifest.json").version')"
           npm ci --ignore-scripts
           npm run build
           npm test
@@ -40,4 +49,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Diwan $GITHUB_REF_NAME" --generate-notes main.js manifest.json styles.css
+          gh release create "$VERSION" --verify-tag --title "Diwan $VERSION" --generate-notes main.js manifest.json styles.css
