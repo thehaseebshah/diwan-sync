@@ -113,7 +113,7 @@ class Connect extends Modal {
       manual.createEl("br");
       return input;
     };
-    const url = field("Worker origin ", false);
+    const url = field("Server address ", false);
     url.value = this.origin;
     new Setting(this.contentEl).addButton((b) =>
       b
@@ -125,7 +125,7 @@ class Connect extends Modal {
             this.close();
           } catch {
             new Notice(
-              "GitHub sign-in is unavailable. Check your Worker origin or use manual credentials.",
+              "GitHub sign-in is unavailable. Check your Server address or use manual credentials.",
             );
           }
         }),
@@ -181,13 +181,18 @@ export default class Diwan extends Plugin {
   settingsIssue = "";
   portableNames = Platform.isWin || Platform.isAndroidApp;
   mobileButton?: HTMLButtonElement;
-  history: string[] = [];
+  history: { time: Date; action: string; path: string }[] = [];
+  statusLabel = "";
+  diagnostics = "";
+  refreshLog?: () => void;
+  record(action: string, path: string) {
+    this.history.unshift({ time: new Date(), action, path });
+    if (this.history.length > 50) this.history.pop();
+  }
   updateStatus(label: string) {
     const active = label.includes("syncing") || label.includes(" / ");
-    if (!label.includes(" / ")) {
-      this.history.unshift(new Date().toLocaleTimeString() + " · " + label);
-      this.history.length = Math.min(this.history.length, 30);
-    }
+    this.statusLabel = label;
+    this.refreshLog?.();
     const button = this.mobileButton;
     if (!button) {
       this.status.setText(label);
@@ -206,9 +211,58 @@ export default class Diwan extends Plugin {
   showLog() {
     const log = new Modal(this.app);
     log.setTitle("Sync log");
-    log.contentEl.createEl("p", { text: this.summary });
-    for (const text of [...this.issues, ...this.history])
-      log.contentEl.createDiv({ text });
+    const body = log.contentEl;
+    body.addClass("diwan-log");
+    const status = body.createEl("strong");
+    const checked = body.createDiv({ cls: "diwan-muted" });
+    const alerts = body.createDiv();
+    const heading = body.createEl("h4");
+    const list = body.createDiv();
+    const details = body.createEl("details");
+    details.createEl("summary", { text: "Technical details" });
+    const stats = details.createDiv();
+    let newest: object | undefined;
+    const render = () => {
+      status.setText(
+        this.statusLabel === "Diwan synced" ? "Up to date" : this.statusLabel,
+      );
+      checked.setText(this.summary);
+      details.hidden = !this.diagnostics;
+      stats.setText(this.diagnostics);
+      alerts.empty();
+      if (this.issues.length) {
+        alerts.createEl("h4", { text: "Needs attention" });
+        for (const issue of this.issues) alerts.createDiv({ text: issue });
+      }
+      heading.setText(
+        this.history.length
+          ? "Recent changes on this device"
+          : "No changes recorded this session",
+      );
+      if (newest === this.history[0]) return;
+      newest = this.history[0];
+      list.empty();
+      for (const { time, action, path } of this.history) {
+        const row = list.createDiv({ cls: "diwan-event" });
+        const line = row.createDiv();
+        line.createEl("strong", { text: action });
+        line.createEl("time", {
+          text: time.toLocaleString(undefined, {
+            month: "short",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
+            second: "2-digit",
+          }),
+        });
+        row.createDiv({ text: path, attr: { dir: "auto" } });
+      }
+    };
+    this.refreshLog = render;
+    log.onClose = () => {
+      if (this.refreshLog === render) this.refreshLog = undefined;
+    };
+    render();
     log.open();
   }
   mountButton() {
@@ -362,7 +416,11 @@ export default class Diwan extends Plugin {
       name: "Open web editor and revision history",
       callback: () => {
         if (this.profile)
-          window.open(this.profile.origin, "_blank", "noopener,noreferrer");
+          window.open(
+            this.profile.origin + "/?app=1",
+            "_blank",
+            "noopener,noreferrer",
+          );
       },
     });
     this.app.workspace.onLayoutReady(() => {
@@ -854,6 +912,11 @@ export default class Diwan extends Plugin {
     this.running = true;
     const started = Date.now();
     let requests = 0;
+    let changes = 0;
+    const record = (action: string, path: string) => {
+      changes++;
+      this.record(action, path);
+    };
     let failure: string | undefined;
     this.nextPoll = started + (this.profile.minutes ?? 1) * 60000;
     if (manual) this.verified.clear();
@@ -888,7 +951,7 @@ export default class Diwan extends Plugin {
           } catch {
             if (attempt >= attempts)
               throw Error(
-                "Network unavailable. Check your connection and Worker address.",
+                "Network unavailable. Check your connection and server address.",
               );
           }
           await new Promise((done) => window.setTimeout(done, attempt * 500));
@@ -915,6 +978,10 @@ export default class Diwan extends Plugin {
                 },
               );
               this.settingsIssue = "";
+              if (result.sent)
+                record("Settings uploaded", result.sent + " updated");
+              if (result.received)
+                record("Settings downloaded", result.received + " updated");
               profile.baseline = result.base;
               await this.saveData(profile);
               this.settingsDue = Date.now() + 300000;
@@ -964,6 +1031,7 @@ export default class Diwan extends Plugin {
             },
             (done, total) =>
               this.updateStatus("Diwan · " + done + " / " + total),
+            record,
           );
           // Events received during a scan may still need the next pass.
           if (this.removed.size) {
@@ -989,8 +1057,15 @@ export default class Diwan extends Plugin {
       this.failures = 0;
       this.retryAt = 0;
       this.summary =
-        new Date().toLocaleTimeString() +
+        "Last checked " +
+        new Date().toLocaleString() +
         " · " +
+        (changes
+          ? changes + (changes === 1 ? " change" : " changes")
+          : this.issues.length
+            ? "Review needed"
+            : "No changes");
+      this.diagnostics =
         requests +
         " requests · " +
         ((Date.now() - started) / 1000).toFixed(1) +
@@ -1148,7 +1223,11 @@ class SyncSettings extends PluginSettingTab {
       .setDesc("Sign in separately in your browser.")
       .addButton((b) =>
         b.setButtonText("Open notebook").onClick(() => {
-          window.open(profile.origin, "_blank", "noopener,noreferrer");
+          window.open(
+            profile.origin + "/?app=1",
+            "_blank",
+            "noopener,noreferrer",
+          );
         }),
       );
   }

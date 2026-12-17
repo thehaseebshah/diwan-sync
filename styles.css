@@ -69,3 +69,14 @@
     transform: rotate(360deg);
   }
 }
+
+.diwan-log { overflow-wrap: anywhere; }
+.diwan-log .diwan-muted, .diwan-event time, .diwan-log details {
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+.diwan-log .diwan-muted { margin-top: 4px; }
+.diwan-log h4 { margin: 1.4em 0 .4em; }
+.diwan-event { padding: 10px 0; border-top: 1px solid var(--background-modifier-border); }
+.diwan-event > div:first-child { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; align-items: baseline; font-size: var(--font-ui-small); }
+.diwan-log details { margin-top: 18px; }

@@ -4,20 +4,20 @@ Sync notes and attachments between desktop and mobile, review conflicting edits 
 
 ## Hosted service and privacy
 
-The plugin is free. The [hosted Diwan service](https://diwan.haseebshah.com/) requires GitHub sign-in. When space is available, you can start a 14-day trial without a card. Continued hosted sync requires a paid subscription after the trial. Check [pricing](https://diwan.haseebshah.com/pricing) and checkout availability before relying on continued access. You can keep using your local files when sync stops.
+The plugin is free. The [hosted Diwan service](https://diwan.haseebshah.com/) requires GitHub sign-in. Public access is coming soon. During the private beta, invited testers can start a 14-day trial without a card. See the [setup guide](https://diwan.haseebshah.com/docs). Continued hosted sync requires a paid subscription after the trial. Check [pricing](https://diwan.haseebshah.com/pricing) and checkout availability before relying on continued access. You can keep using your local files when sync stops.
 
 GitHub handles sign-in through your browser. The configured server receives file contents, paths, attachments, revisions and any settings you choose to sync. **Sync is not end-to-end encrypted.** Use a server you trust. The hosted service uses Cloudflare for storage, recovery and search, and records usage and account activity for limits and aggregate reporting. Read the [privacy policy](https://diwan.haseebshah.com/privacy-policy) for details. This repository contains the desktop and mobile plugin only.
 
 ## Connect your vault
 
 1. Back up your files. Disable other sync engines for the same vault.
-2. Install and enable Diwan. For BRAT, add `thehaseebshah/diwan-sync` and select Latest. Existing installations keep their connection.
+2. Open **Settings → Community plugins → Browse**, find [Diwan](https://community.obsidian.md/plugins/diwan-independent), then choose **Install** and **Enable**. Check for updates in Community plugins. Existing installations keep their connection.
 3. In Diwan settings, enter your server address and sign in with GitHub. For the hosted service, use `https://diwan.haseebshah.com`.
 4. Let the first sync finish. On your next device, open an empty vault and connect with the same account.
 
 ## Sync and recovery
 
-Diwan checks for changes every minute while Obsidian is active. Use Sync now to recheck all files. In the command palette, search for Diwan to review conflicts, browse version history or recover recently deleted files. Diwan merges separate Markdown edits automatically. Small observed deletions propagate automatically. Review larger batches before approving them.
+Diwan checks for changes every minute while Obsidian is active. Use Sync now to recheck all files. Open sync log shows the latest 50 changes in this session, including file paths. These entries stay in memory on this device. In the command palette, search for Diwan to review conflicts, browse version history or recover recently deleted files. Diwan merges separate Markdown edits automatically. Small observed deletions propagate automatically. Review larger batches before approving them.
 
 Settings sync is optional and can install code from other connected devices. Enable it only on trusted vaults. It includes portable Obsidian preferences, themes, snippets, hotkeys and compatible plug-ins. Device credentials and workspaces stay local.
 

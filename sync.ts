@@ -85,6 +85,7 @@ export async function sync(
     paths: string[],
   ) => Promise<boolean> = async () => false,
   progress?: (done: number, total: number) => void,
+  activity?: (action: string, path: string) => void,
 ) {
   const issues = new Set<string>();
   const conflicts = new Set<string>();
@@ -92,11 +93,19 @@ export async function sync(
     const pending = state.pending;
     if (!pending) return;
     const file = pending.write.revision.file;
+    const previous = state.local.get(file)?.path;
     await client.push(remote, pending.write);
     if (pending.base) state.local.set(file, pending.base);
     else state.local.delete(file);
     state.pending = undefined;
     await save(state, file);
+    const path = pending.base?.path;
+    if (!path && previous) activity?.("Sent deletion", previous);
+    else if (path && pending.write.revision.parents.length < 2) {
+      if (previous && previous !== path)
+        activity?.("Sent move", previous + " → " + path);
+      else activity?.("Uploaded", path);
+    }
   }
   if (state.applying) {
     const { file, previous, next } = state.applying;
@@ -158,6 +167,7 @@ export async function sync(
     }
     state.local.delete(file);
     await save(state, file);
+    if (present) activity?.("Moved to trash", base.path);
   }
   // A peer can delete a note and reuse its name while this device is offline.
   // Retire the old identity only when the local copy is still exactly its base.
@@ -384,6 +394,9 @@ export async function sync(
       revision: head.row.id,
     });
     await save(state, file);
+    if (base && base.path !== head.path)
+      activity?.("Received move", base.path + " → " + head.path);
+    else if (next !== hash) activity?.("Downloaded", head.path);
   }
   for (const [, path] of fresh) {
     tick();
@@ -451,6 +464,7 @@ export async function sync(
     state.applying = undefined;
     state.local.set(file, next);
     await save(state, file);
+    activity?.("Merged edits", next.path);
   }
   if (state.cursor !== cursorBeforeRefresh) {
     for (const [file, heads] of state.heads) {
