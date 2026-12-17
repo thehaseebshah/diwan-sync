@@ -403,7 +403,7 @@ export default class Diwan extends Plugin {
     });
     this.addCommand({
       id: "sync",
-      name: "Sync now and review deletions",
+      name: "Sync now",
       callback: () => void this.run(true),
     });
     this.addCommand({
