@@ -28,6 +28,7 @@ import {
   type Transport,
 } from "./remote.ts";
 import {
+  rebuildIndex,
   maxFile,
   sync,
   type Disk,
@@ -187,6 +188,15 @@ export default class Diwan extends Plugin {
   >();
   lastWarning = "";
   nextPoll = 0;
+  private generation = 0;
+  private idle?: {
+    cursor: number;
+    files: number;
+    generation: number;
+    until: number;
+  };
+  private queue = "";
+  private lastSuccess = 0;
   retryAt = 0;
   failures = 0;
   summary = "No completed sync this session";
@@ -229,6 +239,7 @@ export default class Diwan extends Plugin {
     const body = log.contentEl;
     body.addClass("diwan-log");
     const status = body.createEl("strong");
+    const queue = body.createDiv();
     const checked = body.createDiv({ cls: "diwan-muted" });
     const alerts = body.createDiv();
     const heading = body.createEl("h4");
@@ -237,64 +248,74 @@ export default class Diwan extends Plugin {
     details.createEl("summary", { text: "Technical details" });
     const stats = details.createDiv();
     let newest: object | undefined;
+    let renderedIssues: string[] | undefined;
     const render = () => {
       status.setText(
         this.statusLabel === "Diwan synced" ? "Up to date" : this.statusLabel,
       );
-      checked.setText(this.summary);
+      checked.setText(
+        this.issues.length && this.lastSuccess
+          ? "Last successful sync " +
+              new Date(this.lastSuccess).toLocaleString()
+          : this.summary,
+      );
+      queue.setText(this.queue);
       details.hidden = !this.diagnostics;
       stats.setText(this.diagnostics);
-      alerts.empty();
-      if (this.issues.length) {
-        alerts.createEl("h4", { text: "Needs attention" });
-        for (const issue of this.issues)
-          if (
-            !this.pending.some(
-              (item) =>
-                issue ===
-                pendingDeletion +
-                  "a file missing from this device: " +
-                  item.path,
+      if (renderedIssues !== this.issues) {
+        renderedIssues = this.issues;
+        alerts.empty();
+        if (this.issues.length) {
+          alerts.createEl("h4", { text: "Needs attention" });
+          for (const issue of this.issues)
+            if (
+              !this.pending.some(
+                (item) =>
+                  issue ===
+                  pendingDeletion +
+                    "a file missing from this device: " +
+                    item.path,
+              )
             )
-          )
-            alerts.createDiv({ text: issue });
-        for (const item of this.pending) {
-          const row = new Setting(alerts)
-            .setName(item.path)
-            .setDesc(
-              item.candidate
-                ? "Was this renamed to " + item.candidate + "?"
-                : "Missing on this device. A copy is still in Diwan.",
-            );
-          const button = (label: string, action: Decision["action"]) =>
-            row.addButton((b) =>
-              b.setButtonText(label).onClick(() => {
-                if (this.running) {
-                  new Notice("Wait for sync to finish.");
-                  return;
-                }
-                const apply = () => {
-                  log.close();
-                  void this.run(true, { ...item, action });
-                };
-                if (action !== "delete") return apply();
-                this.review = new Review(
-                  this.app,
-                  "Move to Recently Deleted on all devices?",
-                  [item.path],
-                  (ok) => {
-                    if (ok) apply();
-                  },
-                );
-                this.review.open();
-              }),
-            );
-          if (item.candidate) {
-            button("Same note", "rename");
-            button("Separate notes", "separate");
-          } else {
-            button("Restore here", "restore");
-            button("Delete everywhere", "delete");
+              alerts.createDiv({ text: issue });
+          for (const item of this.pending) {
+            const row = new Setting(alerts)
+              .setName(item.path)
+              .setDesc(
+                item.candidate
+                  ? "Was this renamed to " + item.candidate + "?"
+                  : "Missing on this device. A copy is still in Diwan.",
+              );
+            const button = (label: string, action: Decision["action"]) =>
+              row.addButton((b) =>
+                b.setButtonText(label).onClick(() => {
+                  if (this.running) {
+                    new Notice("Wait for sync to finish.");
+                    return;
+                  }
+                  const apply = () => {
+                    log.close();
+                    void this.run(true, { ...item, action });
+                  };
+                  if (action !== "delete") return apply();
+                  this.review = new Review(
+                    this.app,
+                    "Move to Recently Deleted on all devices?",
+                    [item.path],
+                    (ok) => {
+                      if (ok) apply();
+                    },
+                  );
+                  this.review.open();
+                }),
+              );
+            if (item.candidate) {
+              button("Same note", "rename");
+              button("Separate notes", "separate");
+            } else {
+              button("Restore here", "restore");
+              button("Delete everywhere", "delete");
+            }
           }
         }
       }
@@ -480,6 +501,17 @@ export default class Diwan extends Plugin {
       callback: () => void this.run(true),
     });
     this.addCommand({
+      id: "repair-sync",
+      name: "Repair sync",
+      callback: () => {
+        if (this.running) {
+          new Notice("Wait for sync to finish.");
+          return;
+        }
+        void this.run(true, undefined, true);
+      },
+    });
+    this.addCommand({
       id: "review",
       name: "Open sync log",
       callback: () => this.showLog(),
@@ -500,14 +532,13 @@ export default class Diwan extends Plugin {
       if (this.stopped) return;
       if (!this.profile) this.setup();
       else void this.run(false);
-      if (Platform.isMobile) {
+      {
         const resume = () => {
           if (
             !this.stopped &&
             !this.running &&
             this.profile &&
-            !document.hidden &&
-            (this.failures || Date.now() >= this.nextPoll)
+            !document.hidden
           ) {
             this.retryAt = 0;
             void this.run(false);
@@ -517,7 +548,9 @@ export default class Diwan extends Plugin {
         this.registerDomEvent(window, "online", resume);
       }
       const change = (file: { path: string }) => {
-        this.dirty.add(file.path);
+        this.generation++;
+        if (this.app.vault.getFileByPath(file.path)) this.dirty.add(file.path);
+        else this.dirty.delete(file.path);
         this.verified.delete(file.path);
         window.clearTimeout(this.timer);
         this.timer = window.setTimeout(() => void this.run(false), 3000);
@@ -531,6 +564,7 @@ export default class Diwan extends Plugin {
         v.on("rename", (file, oldPath) => {
           if (file instanceof TFile && this.profile) {
             this.verified.delete(oldPath);
+            this.dirty.delete(oldPath);
             rememberMove(this.moves, logical(oldPath), logical(file.path));
             this.saveMoves();
           }
@@ -919,6 +953,7 @@ export default class Diwan extends Plugin {
       return bytes;
     };
     return {
+      dirty: (path) => this.dirty.has(path),
       modified: (path) => v.getFileByPath(path)?.stat.mtime ?? 0,
       tooLarge: (path) => (v.getFileByPath(path)?.stat.size ?? 0) > maxFile,
       unchanged: (path, hash) => {
@@ -1000,7 +1035,7 @@ export default class Diwan extends Plugin {
       },
     };
   }
-  async run(manual: boolean, decision?: Decision) {
+  async run(manual: boolean, decision?: Decision, repair = false) {
     if (this.stopped) return;
     if (!this.profile) {
       if (manual) this.setup();
@@ -1014,6 +1049,7 @@ export default class Diwan extends Plugin {
     }
     this.running = true;
     const started = Date.now();
+    const generation = this.generation;
     let requests = 0;
     let changes = 0;
     const record = (action: string, path: string) => {
@@ -1022,7 +1058,7 @@ export default class Diwan extends Plugin {
     };
     let failure: string | undefined;
     this.nextPoll = started + (this.profile.minutes ?? 1) * 60000;
-    if (manual) this.verified.clear();
+    if (manual && !decision) this.verified.clear();
     const { origin, id, scope } = this.profile;
     let store: Awaited<ReturnType<typeof checkpoint>> | undefined;
     try {
@@ -1031,7 +1067,7 @@ export default class Diwan extends Plugin {
         this.updateStatus("Offline");
         return;
       }
-      this.updateStatus("Diwan syncing…");
+      this.updateStatus(repair ? "Rebuilding sync index…" : "Diwan syncing…");
       const token = this.app.secretStorage.getSecret("diwan-token-" + id);
       if (!token || !scope.startsWith("managed-v2:"))
         throw Error("Reconnect device");
@@ -1066,6 +1102,15 @@ export default class Diwan extends Plugin {
         async (lock) => {
           if (!lock) throw Error("Already syncing");
           const profile = this.profile!;
+          if (repair) {
+            store = await checkpoint(id);
+            const index = await rebuildIndex(client, api, store.state);
+            if (this.stopped) throw Error("Stopped");
+            await store.replaceIndex(index);
+            this.verified.clear();
+            this.idle = undefined;
+            return;
+          }
           if (profile.settings && (manual || Date.now() >= this.settingsDue)) {
             try {
               const result = await syncSettings(
@@ -1099,8 +1144,23 @@ export default class Diwan extends Plugin {
               this.settingsDue = Date.now() + 60000;
             }
           }
+          // While idle, ask for changes without reopening thousands of local
+          // records. A foreground edit, failure or periodic scan bypasses this.
+          const idle = this.idle;
+          if (
+            !manual &&
+            idle &&
+            idle.generation === generation &&
+            started < idle.until &&
+            !this.failures &&
+            !this.issues.length &&
+            !(await api.page("changes", idle.cursor)).length &&
+            this.generation === generation
+          )
+            return;
+          this.idle = undefined;
           store = await checkpoint(id);
-          if (manual) store.stamps.clear();
+          if (manual && !decision) store.stamps.clear();
           const disk = this.disk(store.stamps);
           const pending: MissingNote[] = [];
           this.issues = await sync(
@@ -1137,9 +1197,27 @@ export default class Diwan extends Plugin {
               this.updateStatus("Diwan · " + done + " / " + total),
             record,
             this.moves,
-            { removed: this.removed, pending, decision },
+            {
+              removed: this.removed,
+              pending,
+              decision,
+              queue: (uploads, downloads) => {
+                this.queue = [
+                  uploads ? uploads + " to upload" : "",
+                  downloads ? downloads + " to download" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+              },
+            },
           );
           this.pending = pending;
+          if (
+            this.issues.some((issue) =>
+              issue.startsWith("Local index mismatch"),
+            )
+          )
+            store.stamps.clear();
           // Events received during a scan may still need the next pass.
           if (this.removed.size || this.moves.size) {
             const tracked = new Set(
@@ -1161,13 +1239,28 @@ export default class Diwan extends Plugin {
           for (const path of store.stamps.keys())
             if (!this.app.vault.getFileByPath(path)) store.stamps.delete(path);
           await store.persist();
+          if (!this.issues.length && generation === this.generation)
+            this.idle = {
+              cursor: store.state.cursor,
+              files: store.state.local.size,
+              generation,
+              until: Date.now() + 300000,
+            };
         },
       );
+      if (repair) {
+        this.failures = 0;
+        this.retryAt = 0;
+        this.updateStatus("Sync index rebuilt");
+        new Notice("Sync index rebuilt. Your notes were left untouched.");
+        return;
+      }
       if (this.settingsIssue) this.issues.push(this.settingsIssue);
       this.failures = 0;
       this.retryAt = 0;
+      if (!this.issues.length) this.lastSuccess = Date.now();
       this.summary =
-        "Last checked " +
+        (this.issues.length ? "Last checked " : "Last successful sync ") +
         new Date().toLocaleString() +
         " · " +
         (changes
@@ -1224,8 +1317,9 @@ export default class Diwan extends Plugin {
       if (!this.stopped && this.manifest?.dir) {
         const summary = {
           updatedAt: Date.now(),
-          files: store?.state.local.size,
-          cursor: store?.state.cursor,
+          files: store?.state.local.size ?? this.idle?.files,
+          cursor: store?.state.cursor ?? this.idle?.cursor,
+          lastSuccess: this.lastSuccess,
           issues: this.issues.length,
           failures: this.failures,
           failure,

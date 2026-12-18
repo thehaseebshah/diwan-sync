@@ -22,6 +22,7 @@ export type Disk = {
   list(): string[];
   renameCase?(from: string, to: string, hash: string): Promise<void>;
   modified?(path: string): number;
+  dirty?(path: string): boolean;
   unchanged?(path: string, hash: string): boolean;
   tooLarge?(path: string): boolean;
   read(path: string): Promise<Uint8Array | null>;
@@ -74,6 +75,25 @@ export async function pull(
   }
 }
 
+// Rebuild separately. Network failures leave the previous index and local
+// edit baselines intact. No file writes, uploads or deletions run during repair.
+export async function rebuildIndex(
+  client: Client,
+  remote: Service,
+  state: State,
+) {
+  if (state.pending || state.applying)
+    throw Error("Finish the interrupted sync before repairing.");
+  const rebuilt = empty();
+  await pull(client, remote, rebuilt);
+  if (
+    rebuilt.cursor < state.cursor ||
+    [...state.local.keys()].some((file) => !rebuilt.heads.has(file))
+  )
+    throw Error("Incomplete remote history. The local index was kept.");
+  return rebuilt;
+}
+
 // Keep intermediate names too: an in-flight upload can checkpoint one of them.
 export function rememberMove(
   moves: Map<string, string>,
@@ -101,6 +121,7 @@ export type ReviewOptions = {
   removed?: ReadonlySet<string>;
   pending?: MissingNote[];
   decision?: Decision;
+  queue?: (uploads: number, downloads: number) => void;
 };
 export type Checkpoint = (state: State, file?: string) => Promise<void>;
 export async function sync(
@@ -119,6 +140,11 @@ export async function sync(
   review: ReviewOptions = {},
 ) {
   const issues = new Set<string>();
+  const uploads = new Set<string>(),
+    downloadsWaiting = new Set<string>();
+  function reportQueue() {
+    review.queue?.(uploads.size, downloadsWaiting.size);
+  }
   const conflicts = new Set<string>();
   async function finish() {
     const pending = state.pending;
@@ -130,6 +156,9 @@ export async function sync(
     else state.local.delete(file);
     state.pending = undefined;
     await save(state, file);
+    if (pending.base) uploads.delete(pending.base.path);
+    if (previous) uploads.delete(previous);
+    reportQueue();
     const path = pending.base?.path;
     if (!path && previous) activity?.("Sent deletion", previous);
     else if (path && pending.write.revision.parents.length < 2) {
@@ -212,6 +241,8 @@ export async function sync(
       state.applying = undefined;
     }
     state.local.delete(file);
+    downloadsWaiting.delete(file);
+    reportQueue();
     await save(state, file);
     if (present) activity?.("Moved to trash", base.path);
   }
@@ -366,6 +397,8 @@ export async function sync(
     path: string,
     data: Uint8Array | null,
   ) {
+    uploads.add(path);
+    reportQueue();
     const write = await client.prepare(
       file,
       base ? [base.revision] : [],
@@ -384,6 +417,9 @@ export async function sync(
   const fresh = [...files].filter(
     ([k, p]) => !held.has(p) && !owners.has(k) && !skipped.has(k),
   );
+  for (const [, path] of fresh) uploads.add(path);
+  for (const path of held) uploads.add(path);
+  for (const path of approved) uploads.add(path);
   const total = state.heads.size + fresh.length;
   let processed = 0;
   function tick() {
@@ -398,9 +434,13 @@ export async function sync(
   for (const entry of state.heads) {
     const [file, heads] = entry;
     const base = state.local.get(file);
-    if (heads.length === 1 && base?.revision === heads[0]!.row.id)
+    if (heads.length === 1 && base?.revision === heads[0]!.row.id) {
       settled.push(entry);
-    else if (
+      const path = renamed.get(file) ?? files.get(canonical(base.path));
+      if (restore.has(file)) downloadsWaiting.add(file);
+      else if (path && (path !== base.path || disk.dirty?.(path)))
+        uploads.add(path);
+    } else if (
       !base &&
       heads.length === 1 &&
       !heads[0]!.deleted &&
@@ -409,6 +449,10 @@ export async function sync(
       downloads.push(entry);
     else incomingFirst.push(entry);
   }
+  for (const [file, heads] of [...downloads, ...incomingFirst])
+    if (heads.length === 1 && (!heads[0]!.deleted || state.local.has(file)))
+      downloadsWaiting.add(file);
+  reportQueue();
   // Timestamps affect scheduling only. A timestamp never proves file equality.
   const modified = disk.modified;
   if (modified) {
@@ -477,7 +521,14 @@ export async function sync(
       await retire(file, base, !!data);
       continue;
     }
-    if (base?.revision === head.row.id && !restore.has(file)) continue;
+    if (base?.revision === head.row.id && !restore.has(file)) {
+      if (path) uploads.delete(path);
+      // Staggered stamp expiry already caused this read. Check the actual
+      // bytes against the saved revision without requesting any bodies.
+      if (data && !(await client.matches(head.row, data)))
+        issues.add("Local index mismatch. Run Repair sync: " + base.path);
+      continue;
+    }
     // Adopt an existing copy only after verifying every ordered block locally.
     if (
       !base &&
@@ -486,6 +537,7 @@ export async function sync(
       hash &&
       (await client.matches(head.row, data))
     ) {
+      downloadsWaiting.delete(file);
       state.local.set(file, { path, hash, revision: head.row.id });
       await save(state, file);
       continue;
@@ -543,6 +595,8 @@ export async function sync(
       revision: head.row.id,
     });
     await save(state, file);
+    downloadsWaiting.delete(file);
+    reportQueue();
     if (merged) activity?.("Merged edits", head.path);
     else if (base && hash && base.path !== head.path)
       activity?.("Received move", base.path + " → " + head.path);
@@ -623,13 +677,14 @@ export async function sync(
           ? state.local.has(file)
           : state.local.get(file)?.revision !== h.row.id)
       ) {
+        downloadsWaiting.add(file);
         issues.add("Incoming changes waiting for the next sync");
-        break;
       }
     }
   }
   for (const heads of state.heads.values())
     if (heads.length > 1)
       issues.add("Review competing revisions: " + heads[0]!.path);
+  reportQueue();
   return [...issues];
 }

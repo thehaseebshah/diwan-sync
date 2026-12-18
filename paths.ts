@@ -31,6 +31,7 @@ export function portableDisk(d: Disk): Disk {
     renameCase:
       d.renameCase &&
       ((from, to, hash) => d.renameCase!(localName(from), localName(to), hash)),
+    dirty: (p) => !!d.dirty?.(localName(p)),
     modified: (p) => d.modified?.(localName(p)) ?? 0,
     list: () => d.list().map(logicalName),
     read: (p) => d.read(localName(p)),

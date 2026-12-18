@@ -80,3 +80,7 @@
 .diwan-event { padding: 10px 0; border-top: 1px solid var(--background-modifier-border); }
 .diwan-event > div:first-child { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; align-items: baseline; font-size: var(--font-ui-small); }
 .diwan-log details { margin-top: 18px; }
+
+.diwan-log .setting-item { flex-wrap: wrap; gap: 8px; }
+.diwan-log .setting-item-info { flex-basis: 100%; }
+.diwan-log .setting-item-control { flex-wrap: wrap; justify-content: flex-start; }

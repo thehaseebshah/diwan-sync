@@ -19,6 +19,10 @@ GitHub handles sign-in through your browser. The configured server receives file
 
 Diwan checks for changes every minute while Obsidian is active. Use Sync now to recheck all files. Open sync log shows the latest 50 changes in this session, including file paths. These entries stay in memory on this device. In the command palette, search for Diwan to review conflicts, browse version history or recover recently deleted files. Diwan merges separate Markdown edits automatically. Small observed deletions propagate automatically. Review larger batches before approving them.
 
+Open **Diwan → Open sync log** to check the last successful sync in this session, queued transfers and missing files. If a single new Markdown note appears while one disappears without a recorded rename or deletion, Diwan holds that upload for review. Choose **Same note** to keep its history, or **Separate notes** to upload the new one independently. For a missing file, **Restore here** downloads the saved copy. **Delete everywhere** asks for confirmation first.
+
+**Repair sync** rebuilds the device's list of server revisions from verified metadata. It leaves the local files and their edit history alone. Finish interrupted transfers first. The next sync checks local content again.
+
 Settings sync is optional and can install code from other connected devices. Enable it only on trusted vaults. It includes portable Obsidian preferences, themes, snippets, hotkeys and compatible plug-ins. Device credentials and workspaces stay local.
 
 ## Build

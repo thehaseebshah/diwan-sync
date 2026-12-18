@@ -14,6 +14,7 @@ export async function checkpoint(namespace: string) {
     });
   }
   const state: State = empty();
+  let stamps = new Map<string, import("./policy.ts").Stamp>();
   const tx = db.transaction("sync");
   const it = tx.objectStore("sync").openCursor();
   it.onsuccess = () => {
@@ -21,17 +22,11 @@ export async function checkpoint(namespace: string) {
     if (!c) return;
     if (c.key === "index") Object.assign(state, c.value);
     else if (c.key === "intent") Object.assign(state, c.value);
-    else if (c.key !== "stamps") state.local.set(String(c.key), c.value);
+    else if (c.key === "stamps") stamps = c.value;
+    else state.local.set(String(c.key), c.value);
     c.continue();
   };
   await done(tx);
-  const stamps = await new Promise<Map<string, import("./policy.ts").Stamp>>(
-    (resolve, reject) => {
-      const req = db.transaction("sync").objectStore("sync").get("stamps");
-      req.onsuccess = () => resolve(req.result ?? new Map());
-      req.onerror = () => reject(req.error);
-    },
-  );
   async function persist() {
     const tx = db.transaction("sync", "readwrite");
     tx.objectStore("sync").put(stamps, "stamps");
@@ -51,5 +46,22 @@ export async function checkpoint(namespace: string) {
     await done(tx);
     cursor = s.cursor;
   };
-  return { state, save, stamps, persist, close: () => db.close() };
+  async function replaceIndex(next: State) {
+    const tx = db.transaction("sync", "readwrite", { durability: "strict" });
+    const store = tx.objectStore("sync");
+    store.put({ cursor: next.cursor, heads: next.heads }, "index");
+    store.delete("stamps");
+    await done(tx);
+    state.cursor = cursor = next.cursor;
+    state.heads = next.heads;
+    stamps.clear();
+  }
+  return {
+    state,
+    save,
+    stamps,
+    persist,
+    replaceIndex,
+    close: () => db.close(),
+  };
 }
