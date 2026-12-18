@@ -20,3 +20,17 @@ test('published Markdown retains Urdu, emphasis and footnotes', () => {
   assert.match(html, /footnote/);
   assert.match(html, /Reference/);
 });
+
+import { rememberMove } from './sync.ts';
+
+test('renames survive a restart and keep an intermediate upload linked', () => {
+  const moves = new Map();
+  rememberMove(moves, 'first.md', 'second.md');
+  const restored = new Map(JSON.parse(JSON.stringify([...moves])));
+  rememberMove(restored, 'second.md', 'third.md');
+  assert.equal(restored.get('first.md'), 'third.md');
+  assert.equal(restored.get('second.md'), 'third.md');
+  rememberMove(restored, 'third.md', 'first.md');
+  assert.equal(restored.has('first.md'), false);
+  assert.equal(restored.get('third.md'), 'first.md');
+});

@@ -3,7 +3,7 @@ import { automatic, reusable, type Stamp } from "./policy.ts";
 import { RozgoSuggest } from "./rozgo.ts";
 import { DiwanRecentFiles } from "./vendor/recent-files/recentFiles.ts";
 import { versions, restore, versionLabel, savedTime } from "./history.ts";
-import { pull } from "./sync.ts";
+import { pull, pendingDeletion, rememberMove } from "./sync.ts";
 import { portableDisk, logicalName, localName } from "./paths.ts";
 import { syncSettings } from "./settings.ts";
 import { setIcon, Platform, requireApiVersion } from "obsidian";
@@ -166,6 +166,13 @@ export default class Diwan extends Plugin {
   review?: Review;
   issues: string[] = [];
   removed = new Set<string>();
+  private moves = new Map<string, string>();
+  private saveMoves() {
+    if (this.profile)
+      this.app.saveLocalStorage("diwan-moves-" + this.profile.id, [
+        ...this.moves,
+      ]);
+  }
   dirty = new Set<string>();
   verified = new Map<
     string,
@@ -314,6 +321,15 @@ export default class Diwan extends Plugin {
       return;
     }
     if (this.profile) {
+      const moves = this.app.loadLocalStorage("diwan-moves-" + this.profile.id);
+      if (Array.isArray(moves))
+        for (const pair of moves)
+          if (
+            Array.isArray(pair) &&
+            typeof pair[0] === "string" &&
+            typeof pair[1] === "string"
+          )
+            this.moves.set(pair[0], pair[1]);
       const pending = this.app.loadLocalStorage(
         "diwan-removed-" + this.profile.id,
       );
@@ -453,13 +469,28 @@ export default class Diwan extends Plugin {
       const v = this.app.vault;
       this.registerEvent(v.on("modify", change));
       this.registerEvent(v.on("create", change));
-      this.registerEvent(v.on("rename", change));
+      const logical = (path: string) =>
+        this.portableNames ? logicalName(path) : path;
+      this.registerEvent(
+        v.on("rename", (file, oldPath) => {
+          if (file instanceof TFile && this.profile) {
+            this.verified.delete(oldPath);
+            rememberMove(this.moves, logical(oldPath), logical(file.path));
+            this.saveMoves();
+          }
+          change(file);
+        }),
+      );
       this.registerEvent(
         v.on("delete", (file) => {
           if (file instanceof TFile && this.profile) {
-            this.removed.add(
-              this.portableNames ? logicalName(file.path) : file.path,
-            );
+            const path = logical(file.path);
+            this.removed.add(path);
+            if (this.moves.size) {
+              for (const [source, target] of this.moves)
+                if (target === path) this.moves.delete(source);
+              this.saveMoves();
+            }
             this.saveRemovals();
           }
           change(file);
@@ -1036,12 +1067,16 @@ export default class Diwan extends Plugin {
             (done, total) =>
               this.updateStatus("Diwan · " + done + " / " + total),
             record,
+            this.moves,
           );
           // Events received during a scan may still need the next pass.
-          if (this.removed.size) {
+          if (this.removed.size || this.moves.size) {
             const tracked = new Set(
               [...store.state.local.values()].map((b) => b.path),
             );
+            for (const source of this.moves.keys())
+              if (!tracked.has(source)) this.moves.delete(source);
+            this.saveMoves();
             for (const path of this.removed)
               if (
                 !tracked.has(path) ||
@@ -1078,9 +1113,14 @@ export default class Diwan extends Plugin {
         ? "Diwan · " + this.issues.length + " to review"
         : "Diwan synced";
       this.updateStatus(label);
-      if (manual || (this.issues.length && this.lastWarning !== label))
-        new Notice(this.issues.join("\n") || label, 10000);
-      this.lastWarning = label;
+      // Pending removals stay in the sync log until the user initiates review.
+      const warnings = manual
+        ? this.issues
+        : this.issues.filter((issue) => !issue.startsWith(pendingDeletion));
+      const message = warnings.join("\n");
+      if (manual || (message && this.lastWarning !== message))
+        new Notice(message || label, 10000);
+      this.lastWarning = message;
     } catch (err) {
       const cause = err instanceof Error ? err.message : "Unavailable";
       const delay = Math.min(300, 15 * 2 ** Math.min(5, this.failures++));

@@ -73,6 +73,20 @@ export async function pull(
   }
 }
 
+// Keep intermediate names too: an in-flight upload can checkpoint one of them.
+export function rememberMove(
+  moves: Map<string, string>,
+  from: string,
+  to: string,
+) {
+  for (const [source, destination] of moves)
+    if (destination === from) moves.set(source, to);
+  moves.delete(to);
+  if (from !== to) moves.set(from, to);
+}
+
+export const pendingDeletion = "Choose Sync now to review ";
+
 export type Checkpoint = (state: State, file?: string) => Promise<void>;
 export async function sync(
   client: Client,
@@ -86,6 +100,7 @@ export async function sync(
   ) => Promise<boolean> = async () => false,
   progress?: (done: number, total: number) => void,
   activity?: (action: string, path: string) => void,
+  moves?: ReadonlyMap<string, string>,
 ) {
   const issues = new Set<string>();
   const conflicts = new Set<string>();
@@ -148,9 +163,13 @@ export async function sync(
   }
   for (const [file, heads] of state.heads)
     for (const h of heads) if (!h.deleted) claim(file, h.path);
-  const removals = [...state.local].filter(([file]) => {
+  const removals = [...state.local].filter(([file, base]) => {
     const heads = state.heads.get(file);
-    return heads?.length === 1 && heads[0]!.deleted;
+    return (
+      heads?.length === 1 &&
+      heads[0]!.deleted &&
+      files.has(canonical(base.path))
+    );
   });
   const allowTrash =
     removals.length > 0 &&
@@ -201,11 +220,19 @@ export async function sync(
     claim(file, b.path);
   }
   const missing = new Map<string, string[]>();
-  for (const [file, b] of state.local)
-    if (!files.has(canonical(b.path))) {
+  const renamed = new Map<string, string>();
+  // Match Obsidian's explicit moves before comparing bytes. A user may
+  // rename and edit between checks, even when other notes have identical text.
+  for (const [file, b] of state.local) {
+    if (files.has(canonical(b.path))) continue;
+    const target = moves?.get(b.path);
+    if (target && files.get(canonical(target)) === target) {
+      renamed.set(file, target);
+      claim(file, target); // conflicting owners go to review, never overwrite
+    } else {
       missing.set(b.hash, [...(missing.get(b.hash) ?? []), file]);
     }
-  const renamed = new Map<string, string>();
+  }
   const extras = new Map<string, string[]>();
   async function load(path: string) {
     const data = await disk.read(path);
@@ -232,7 +259,10 @@ export async function sync(
     }
   }
   const deletions = [...state.local].filter(
-    ([file, b]) => !files.has(canonical(b.path)) && !renamed.has(file),
+    ([file, b]) =>
+      !files.has(canonical(b.path)) &&
+      !renamed.has(file) &&
+      !state.heads.get(file)?.some((h) => h.deleted),
   );
   const allowDelete =
     deletions.length > 0 &&
@@ -320,7 +350,9 @@ export async function sync(
       continue;
     }
     if (base && !data && !head.deleted && !allowDelete) {
-      issues.add("Deletion pending: " + base.path);
+      issues.add(
+        pendingDeletion + "a file missing from this device: " + base.path,
+      );
       continue;
     }
     if (
@@ -338,7 +370,7 @@ export async function sync(
     if (head.deleted) {
       if (!base) continue;
       if (data && !allowTrash) {
-        issues.add("Deletion pending: " + base.path);
+        issues.add(pendingDeletion + "a file deleted elsewhere: " + base.path);
         continue;
       }
       await retire(file, base, !!data);
