@@ -100,8 +100,9 @@ class Connect extends Modal {
   onOpen() {
     this.titleEl.setText("Connect Diwan");
     this.contentEl.createEl("p", {
-      text: "Diwan syncs visible files in both directions. Your server can read them. Turn off other sync services in this vault first.",
+      text: "Turn off other sync services for this vault first. Diwan syncs visible files in both directions. The server can read them.",
     });
+    this.contentEl.createEl("p", { text: "Server · " + this.origin });
     const manual = this.contentEl.createEl("details");
     manual.open = !this.origin;
     manual.createEl("summary", { text: "Server and manual sign-in" });
@@ -125,7 +126,7 @@ class Connect extends Modal {
             this.close();
           } catch {
             new Notice(
-              "GitHub sign-in is unavailable. Check your Server address or use manual credentials.",
+              "GitHub sign-in is unavailable. Check your server address or use manual credentials.",
             );
           }
         }),
@@ -491,7 +492,8 @@ export default class Diwan extends Plugin {
     new Connect(
       this.app,
       this.profile?.origin ??
-        (typeof DIWAN_ORIGIN === "string" ? DIWAN_ORIGIN : ""),
+        ((typeof DIWAN_ORIGIN === "string" && DIWAN_ORIGIN) ||
+          "https://diwan.haseebshah.com"),
       async (origin) => {
         if (this.profile && this.profile.origin !== origin) throw Error();
         const login = await begin(origin, "plugin");
@@ -732,7 +734,9 @@ export default class Diwan extends Plugin {
       if (!token) throw Error("Sign in to Diwan first.");
       const session = await openSession(profile.origin, token, transport);
       if (!session.canPublish || session.scope !== profile.scope)
-        throw Error("Publishing requires a connected owner account.");
+        throw Error(
+          "Open Settings → Account in the web editor to set up publishing first.",
+        );
       const api = remote(profile.origin, token, profile.scope, transport);
       const client = await vault();
       const store = await checkpoint(profile.id);

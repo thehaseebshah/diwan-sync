@@ -1,6 +1,6 @@
 # Diwan
 
-Sync notes and attachments between desktop and mobile, review conflicting edits and recover earlier versions. Diwan connects Obsidian to a compatible Diwan server. You need a server address, a network connection and an authorized account to sync.
+Sync notes and attachments between desktop and mobile, review conflicting edits and recover earlier versions. Diwan connects Obsidian to a compatible Diwan server. You need a network connection and an authorized account to sync.
 
 ## Hosted service and privacy
 
@@ -12,7 +12,7 @@ GitHub handles sign-in through your browser. The configured server receives file
 
 1. Back up your files. Disable other sync engines for the same vault.
 2. Open **Settings → Community plugins → Browse**, find [Diwan](https://community.obsidian.md/plugins/diwan-independent), then choose **Install** and **Enable**. Check for updates in Community plugins. Existing installations keep their connection.
-3. In Diwan settings, enter your server address and sign in with GitHub. For the hosted service, use `https://diwan.haseebshah.com`.
+3. Go to **Settings → Diwan → Connect** and sign in with GitHub. New installations default to `https://diwan.haseebshah.com`. For another server, expand **Server and manual sign-in** first.
 4. Let the first sync finish. On your next device, open an empty vault and connect with the same account.
 
 ## Sync and recovery
