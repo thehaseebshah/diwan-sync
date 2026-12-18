@@ -27,7 +27,13 @@ import {
   discover,
   type Transport,
 } from "./remote.ts";
-import { maxFile, sync, type Disk } from "./sync.ts";
+import {
+  maxFile,
+  sync,
+  type Disk,
+  type Decision,
+  type MissingNote,
+} from "./sync.ts";
 
 declare const DIWAN_ORIGIN: string;
 type Profile = {
@@ -165,6 +171,7 @@ export default class Diwan extends Plugin {
   status!: HTMLElement;
   review?: Review;
   issues: string[] = [];
+  pending: MissingNote[] = [];
   removed = new Set<string>();
   private moves = new Map<string, string>();
   private saveMoves() {
@@ -240,7 +247,56 @@ export default class Diwan extends Plugin {
       alerts.empty();
       if (this.issues.length) {
         alerts.createEl("h4", { text: "Needs attention" });
-        for (const issue of this.issues) alerts.createDiv({ text: issue });
+        for (const issue of this.issues)
+          if (
+            !this.pending.some(
+              (item) =>
+                issue ===
+                pendingDeletion +
+                  "a file missing from this device: " +
+                  item.path,
+            )
+          )
+            alerts.createDiv({ text: issue });
+        for (const item of this.pending) {
+          const row = new Setting(alerts)
+            .setName(item.path)
+            .setDesc(
+              item.candidate
+                ? "Was this renamed to " + item.candidate + "?"
+                : "Missing on this device. A copy is still in Diwan.",
+            );
+          const button = (label: string, action: Decision["action"]) =>
+            row.addButton((b) =>
+              b.setButtonText(label).onClick(() => {
+                if (this.running) {
+                  new Notice("Wait for sync to finish.");
+                  return;
+                }
+                const apply = () => {
+                  log.close();
+                  void this.run(true, { ...item, action });
+                };
+                if (action !== "delete") return apply();
+                this.review = new Review(
+                  this.app,
+                  "Move to Recently Deleted on all devices?",
+                  [item.path],
+                  (ok) => {
+                    if (ok) apply();
+                  },
+                );
+                this.review.open();
+              }),
+            );
+          if (item.candidate) {
+            button("Same note", "rename");
+            button("Separate notes", "separate");
+          } else {
+            button("Restore here", "restore");
+            button("Delete everywhere", "delete");
+          }
+        }
       }
       heading.setText(
         this.history.length
@@ -890,6 +946,18 @@ export default class Diwan extends Plugin {
           .map((f) => f.path)
           .filter((p) => !p.split("/").some((x) => x.startsWith("."))),
       read,
+      async renameCase(from, to, hash) {
+        const file = v.getFileByPath(from);
+        const bytes = await read(from);
+        if (!file || !bytes || (await fingerprint(bytes)) !== hash)
+          throw Error("File changed during rename");
+        guard();
+        const other = v.getAbstractFileByPath(to);
+        if ((other && other !== file) || file.path !== from)
+          throw Error("Rename blocked: " + to);
+        await v.rename(file, to);
+        if (file.path !== to) throw Error("Rename did not finish: " + to);
+      },
       async replace(path, expected, data) {
         guard();
         const file = v.getAbstractFileByPath(path);
@@ -932,7 +1000,7 @@ export default class Diwan extends Plugin {
       },
     };
   }
-  async run(manual: boolean) {
+  async run(manual: boolean, decision?: Decision) {
     if (this.stopped) return;
     if (!this.profile) {
       if (manual) this.setup();
@@ -1034,6 +1102,7 @@ export default class Diwan extends Plugin {
           store = await checkpoint(id);
           if (manual) store.stamps.clear();
           const disk = this.disk(store.stamps);
+          const pending: MissingNote[] = [];
           this.issues = await sync(
             client,
             api,
@@ -1051,7 +1120,7 @@ export default class Diwan extends Plugin {
                 )
               )
                 return true;
-              if (!manual) return false;
+              if (!manual || decision) return false;
               return new Promise<boolean>((resolve) => {
                 this.review = new Review(
                   this.app,
@@ -1068,7 +1137,9 @@ export default class Diwan extends Plugin {
               this.updateStatus("Diwan · " + done + " / " + total),
             record,
             this.moves,
+            { removed: this.removed, pending, decision },
           );
+          this.pending = pending;
           // Events received during a scan may still need the next pass.
           if (this.removed.size || this.moves.size) {
             const tracked = new Set(
@@ -1143,6 +1214,7 @@ export default class Diwan extends Plugin {
               : cause === "Already syncing"
                 ? "busy"
                 : "local";
+      this.pending = [];
       this.issues = [message];
       this.updateStatus("Diwan paused");
       if (!this.stopped && (manual || this.lastWarning !== message))

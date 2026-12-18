@@ -20,6 +20,7 @@ export const empty = (): State => ({
 });
 export type Disk = {
   list(): string[];
+  renameCase?(from: string, to: string, hash: string): Promise<void>;
   modified?(path: string): number;
   unchanged?(path: string, hash: string): boolean;
   tooLarge?(path: string): boolean;
@@ -87,6 +88,20 @@ export function rememberMove(
 
 export const pendingDeletion = "Choose Sync now to review ";
 
+export type MissingNote = {
+  path: string;
+  revision: string;
+  candidate?: string;
+  hash?: string;
+};
+export type Decision = MissingNote & {
+  action: "rename" | "separate" | "restore" | "delete";
+};
+export type ReviewOptions = {
+  removed?: ReadonlySet<string>;
+  pending?: MissingNote[];
+  decision?: Decision;
+};
 export type Checkpoint = (state: State, file?: string) => Promise<void>;
 export async function sync(
   client: Client,
@@ -101,6 +116,7 @@ export async function sync(
   progress?: (done: number, total: number) => void,
   activity?: (action: string, path: string) => void,
   moves?: ReadonlyMap<string, string>,
+  review: ReviewOptions = {},
 ) {
   const issues = new Set<string>();
   const conflicts = new Set<string>();
@@ -135,6 +151,17 @@ export async function sync(
     ) {
       if (next) state.local.set(file, next);
       else state.local.delete(file);
+    } else if (
+      previous &&
+      next &&
+      previous.path !== next.path &&
+      canonical(previous.path) === canonical(next.path) &&
+      after &&
+      disk.list().includes(next.path) &&
+      (await fingerprint(after)) === previous.hash
+    ) {
+      // Interruption between the native rename and the checked content write.
+      state.local.set(file, { ...previous, path: next.path });
     }
     state.applying = undefined;
     await save(state, file);
@@ -264,12 +291,75 @@ export async function sync(
       !renamed.has(file) &&
       !state.heads.get(file)?.some((h) => h.deleted),
   );
-  const allowDelete =
-    deletions.length > 0 &&
-    (await approve(
-      "upload",
-      deletions.map(([, b]) => b.path),
-    ));
+  // One vanished note and one new note are a possible move, never proof.
+  // Hold the new upload until the user chooses how to treat this pair.
+  const unknown = deletions.filter(
+    ([id, b]) =>
+      !review.removed?.has(b.path) &&
+      /\.md$/i.test(b.path) &&
+      state.heads.get(id)?.length === 1 &&
+      !collisions.has(id),
+  );
+  const candidates = [...extras].flatMap(([hash, paths]) =>
+    paths
+      .filter((p) => /\.md$/i.test(p) && !owners.has(canonical(p)))
+      .map((candidate) => ({ candidate, hash })),
+  );
+  const held = new Set<string>();
+  const restore = new Set<string>();
+  const approved = new Set<string>();
+  const decision = review.decision;
+  const requests: string[] = [];
+  for (const [file, base] of deletions) {
+    if (collisions.has(file) || state.heads.get(file)?.length !== 1) continue;
+    const pair =
+      unknown.length === 1 && unknown[0]![0] === file && candidates.length === 1
+        ? candidates[0]
+        : undefined;
+    const item = {
+      path: base.path,
+      revision: state.heads.get(file)![0]!.row.id,
+      ...pair,
+    };
+    const choice =
+      decision &&
+      decision.path === item.path &&
+      decision.revision === item.revision &&
+      decision.candidate === item.candidate &&
+      decision.hash === item.hash
+        ? decision.action
+        : undefined;
+    if (pair && review.pending && choice !== "separate") {
+      if (
+        choice === "rename" &&
+        (await disk.read(base.path)) === null &&
+        (await fingerprint(await load(pair.candidate))) === pair.hash
+      ) {
+        renamed.set(file, pair.candidate);
+        claim(file, pair.candidate);
+      } else {
+        held.add(pair.candidate);
+        review.pending.push(item);
+      }
+      continue;
+    }
+    if (choice === "restore") restore.add(file);
+    else if (choice === "delete" && item.revision === base.revision)
+      approved.add(base.path);
+    else requests.push(base.path);
+  }
+  // Keep the batch limit for witnessed deletions. An unrelated missing file
+  // must never grant or block permission for the rest.
+  const witnessedPaths = new Set(
+    requests.filter((path) => review.removed?.has(path)),
+  );
+  for (const witnessed of [true, false]) {
+    const group = requests.filter(
+      (path) => witnessedPaths.has(path) === witnessed,
+    );
+    if (group.length && (await approve("upload", group)))
+      for (const path of group) approved.add(path);
+  }
   async function publish(
     file: string,
     base: Base | undefined,
@@ -291,7 +381,9 @@ export async function sync(
     await save(state, file);
     await finish();
   }
-  const fresh = [...files].filter(([k]) => !owners.has(k) && !skipped.has(k));
+  const fresh = [...files].filter(
+    ([k, p]) => !held.has(p) && !owners.has(k) && !skipped.has(k),
+  );
   const total = state.heads.size + fresh.length;
   let processed = 0;
   function tick() {
@@ -349,7 +441,15 @@ export async function sync(
       conflicts.add(file);
       continue;
     }
-    if (base && !data && !head.deleted && !allowDelete) {
+    if (
+      base &&
+      !data &&
+      !head.deleted &&
+      !approved.has(base.path) &&
+      !restore.has(file)
+    ) {
+      if (!review.pending?.some((item) => item.path === base.path))
+        review.pending?.push({ path: base.path, revision: head.row.id });
       issues.add(
         pendingDeletion + "a file missing from this device: " + base.path,
       );
@@ -357,6 +457,7 @@ export async function sync(
     }
     if (
       base &&
+      !restore.has(file) &&
       (hash !== base.hash || path !== base.path) &&
       !(head.deleted && !data)
     ) {
@@ -376,7 +477,7 @@ export async function sync(
       await retire(file, base, !!data);
       continue;
     }
-    if (base?.revision === head.row.id) continue;
+    if (base?.revision === head.row.id && !restore.has(file)) continue;
     // Adopt an existing copy only after verifying every ordered block locally.
     if (
       !base &&
@@ -396,25 +497,41 @@ export async function sync(
       issues.add("Different local copy: " + path);
       continue;
     }
+    await receive(file, head, base, hash, incoming, next);
+  }
+  async function receive(
+    file: string,
+    head: Head,
+    base: Base | undefined,
+    hash: string | null,
+    incoming: Uint8Array,
+    next: string,
+    merged = false,
+  ) {
     const nextBase = { path: head.path, hash: next, revision: head.row.id };
     async function intend() {
       state.applying = { file, previous: base, next: nextBase };
       await save(state, file);
     }
-    if (base && base.path !== head.path) {
-      // Copy before removal. Resume after interruption only for identical content.
+    if (base && hash && base.path !== head.path) {
       if (canonical(base.path) === canonical(head.path)) {
-        issues.add("Case-only rename: " + head.path);
-        continue;
+        if (!disk.renameCase) {
+          issues.add("Case-only rename: " + head.path);
+          return;
+        }
+        await intend();
+        await disk.renameCase(base.path, head.path, hash);
+        if (next !== hash) await disk.replace(head.path, hash, incoming);
+      } else {
+        const existing = await disk.read(head.path);
+        if (existing && (await fingerprint(existing)) !== next) {
+          issues.add("Rename blocked: " + head.path);
+          return;
+        }
+        await intend();
+        if (!existing) await disk.replace(head.path, null, incoming);
+        await disk.replace(base.path, base.hash, null);
       }
-      const existing = await disk.read(head.path);
-      if (existing && (await fingerprint(existing)) !== next) {
-        issues.add("Rename blocked: " + head.path);
-        continue;
-      }
-      await intend();
-      if (!existing) await disk.replace(head.path, null, incoming);
-      await disk.replace(base.path, base.hash, null);
     } else if (next !== hash) {
       await intend();
       await disk.replace(head.path, hash, incoming);
@@ -426,7 +543,8 @@ export async function sync(
       revision: head.row.id,
     });
     await save(state, file);
-    if (base && base.path !== head.path)
+    if (merged) activity?.("Merged edits", head.path);
+    else if (base && hash && base.path !== head.path)
       activity?.("Received move", base.path + " → " + head.path);
     else if (next !== hash) activity?.("Downloaded", head.path);
   }
@@ -448,23 +566,23 @@ export async function sync(
       !a ||
       !b ||
       pair.length > 128 ||
-      pair.some((h) => h.deleted || h.path !== a.path) ||
+      pair.some((h) => h.deleted) ||
+      collisions.has(file) ||
       !base ||
-      base.path !== a.path ||
       !pair.some((h) => h.row.id === base.revision)
     )
       continue;
     const local = await disk.read(base.path);
     if (!local || (await fingerprint(local)) !== base.hash) continue;
     // Identical heads need no ancestry search, including after an earlier merge.
-    let identical = true;
+    let identical = pair.every((h) => h.path === a.path);
     for (const h of pair)
       if (!(await client.matches(h.row, local))) {
         identical = false;
         break;
       }
     const merged = identical
-      ? local
+      ? { path: a.path, data: local }
       : pair.length === 2
         ? await mergeSiblings(client, remote, a.path, a.row, b.row)
         : undefined;
@@ -472,8 +590,8 @@ export async function sync(
     const write = await client.prepare(
       file,
       pair.map((h) => h.row.id),
-      a.path,
-      merged,
+      merged.path,
+      merged.data,
       true,
     );
     // Keep the old local base until the checked disk replacement succeeds.
@@ -485,18 +603,15 @@ export async function sync(
     const latest = state.heads.get(file);
     if (latest?.length !== 1 || latest[0]!.row.id !== write.revision.id)
       continue;
-    const next = {
-      path: a.path,
-      hash: await fingerprint(merged),
-      revision: write.revision.id,
-    };
-    state.applying = { file, previous: base, next };
-    await save(state, file);
-    if (next.hash !== base.hash) await disk.replace(a.path, base.hash, merged);
-    state.applying = undefined;
-    state.local.set(file, next);
-    await save(state, file);
-    activity?.("Merged edits", next.path);
+    await receive(
+      file,
+      latest[0]!,
+      base,
+      base.hash,
+      merged.data,
+      await fingerprint(merged.data),
+      true,
+    );
   }
   if (state.cursor !== cursorBeforeRefresh) {
     for (const [file, heads] of state.heads) {

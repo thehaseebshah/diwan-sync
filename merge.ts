@@ -115,12 +115,36 @@ export async function mergeSiblings(
   const id = [...chain(a)].find((i) => other.has(i));
   const base = id && graph.get(id);
   if (!base) return;
-  for (const row of [base, a, b]) {
-    const m = await client.metadata(row);
-    if (m.path !== path || !m.blocks || m.blocks.length > 32) return;
+  const [origin, first, second] = await Promise.all(
+    [base, a, b].map((row) => client.metadata(row)),
+  );
+  if (
+    !origin ||
+    !first ||
+    !second ||
+    [origin, first, second].some((m) => !m.blocks || m.blocks.length > 32)
+  )
+    return;
+  // One side changed only the name. Keep the other side's bytes verbatim.
+  if (first.path !== second.path) {
+    const moved = first.path === origin.path ? second : first;
+    const edited = moved === first ? second : first;
+    if (
+      edited.path !== origin.path ||
+      !/\.md$/i.test(moved.path) ||
+      JSON.stringify(moved.blocks) !== JSON.stringify(origin.blocks)
+    )
+      return;
+    const data = await client.read(remote, edited === first ? a : b);
+    if (data) return { path: moved.path, data };
+    return;
   }
+  if (origin.path !== path) return;
   const original = await client.read(remote, base),
     left = await client.read(remote, a),
     right = await client.read(remote, b);
-  if (original && left && right) return mergeMarkdown(original, left, right);
+  if (original && left && right) {
+    const data = mergeMarkdown(original, left, right);
+    if (data) return { path, data };
+  }
 }
