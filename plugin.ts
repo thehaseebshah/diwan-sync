@@ -1,3 +1,4 @@
+import { freshRequest, retryable } from "./desktop-transport.ts";
 import { reviewNote } from "./publish.ts";
 import { automatic, reusable, type Stamp } from "./policy.ts";
 import { RozgoSuggest } from "./rozgo.ts";
@@ -1010,6 +1011,8 @@ export default class Diwan extends Plugin {
       this.record(action, path);
     };
     let failure: string | undefined;
+    let transportFailure: string | undefined;
+    let freshConnections = 0;
     this.nextPoll = started + (this.profile.minutes ?? 1) * 60000;
     if (manual && !decision) this.verified.clear();
     const { origin, id, scope } = this.profile;
@@ -1040,7 +1043,29 @@ export default class Diwan extends Plugin {
               ![502, 503, 504].includes(response.status)
             )
               return response;
-          } catch {
+          } catch (error) {
+            if (
+              Platform.isDesktopApp &&
+              !this.stopped &&
+              retryable(url, options, error)
+            ) {
+              requests++;
+              freshConnections++;
+              try {
+                return await freshRequest(url, options);
+              } catch (fallback) {
+                error = fallback;
+              }
+            }
+            const reason =
+              String(error).match(
+                /(?:ERR_|EAI_|ECONN|ENOTFOUND|ETIMEDOUT)[A-Z_]+/,
+              )?.[0] ?? (error instanceof Error ? error.name : "unknown");
+            const operation =
+              new URL(url).pathname.match(
+                /^\/api\/(changes|settings|block|missing|commit|history|heads)\b/,
+              )?.[1] ?? "other";
+            transportFailure = [options.method, operation, reason].join(" ");
             if (attempt >= attempts)
               throw Error(
                 "Network unavailable. Check your connection and server address.",
@@ -1254,6 +1279,9 @@ export default class Diwan extends Plugin {
           issues: this.issues.length,
           failures: this.failures,
           failure,
+          freshConnections,
+          transportFailure:
+            failure === "network" ? transportFailure : undefined,
           requests,
         };
         await this.app.vault.adapter

@@ -34,3 +34,49 @@ test('renames survive a restart and keep an intermediate upload linked', () => {
   assert.equal(restored.has('first.md'), false);
   assert.equal(restored.get('third.md'), 'first.md');
 });
+
+test("connection reset recovery is limited to safe HTTPS sync operations",async()=>{
+  const {retryable}=await import("./desktop-transport.ts");
+  const reset=Error("net::ERR_CONNECTION_RESET");
+  const test=(method,path,error=reset)=>retryable("https://vault.example/api/"+path,{method},error);
+  assert.equal(test("POST","commit"),true);
+  assert.equal(test("POST","missing"),true);
+  assert.equal(test("GET","changes?after=7"),true);
+  assert.equal(test("PUT","block/"+"b".repeat(64)),true);
+  assert.equal(test("POST","settings"),false);
+  assert.equal(test("POST","site/commit"),false);
+  assert.equal(test("POST","commit",Error("ERR_CERT_INVALID")),false);
+  assert.equal(retryable("http://localhost/api/commit",{method:"POST"},reset),false);
+});
+
+test("a fresh connection sends the original revision exactly once and never follows redirects", async () => {
+  const {build}=await import("esbuild");
+  const {EventEmitter}=await import("node:events");
+  const {outputFiles}=await build({entryPoints:["desktop-transport.ts"],bundle:true,format:"cjs",platform:"node",write:false});
+  const module={exports:{}};
+  const writes=[];
+  const request=(url,options,accept)=>{
+    const req=new EventEmitter();
+    req.setTimeout=()=>{};
+    req.end=body=>{
+      writes.push({url,options,body});
+      const res=new EventEmitter();
+      res.statusCode=writes.length===1?200:307;
+      accept(res);
+      res.emit("data",Buffer.from("123"));
+      res.emit("end");
+    };
+    return req;
+  };
+  new Function("module","require",outputFiles[0].text)(module,name=>{
+    assert.equal(name,"node:https");return {request};
+  });
+  const url="https://example.invalid/api/commit";
+  const body=JSON.stringify({id:"original",parents:["previous"]});
+  const headers={"Content-Type":"application/json"};
+  const init={method:"POST",headers,body};
+  assert.equal(await (await module.exports.freshRequest(url,init)).json(),123);
+  assert.deepEqual(writes,[{url,options:{agent:false,method:"POST",headers},body}]);
+  assert.equal((await module.exports.freshRequest(url,init)).status,307);
+  assert.equal(writes.length,2);
+});

@@ -38,7 +38,7 @@ await build({
   outfile: "main.js",
   bundle: true,
   define: { DIWAN_ORIGIN: '""' },
-  external: ["obsidian"],
+  external: ["obsidian", "node:https"],
   format: "cjs",
   target: "es2022",
   footer: { js: credits.split("\n").map(line => "// " + line).join("\n") },
