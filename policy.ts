@@ -20,11 +20,9 @@ export function automatic(
   direction: "upload" | "download",
   paths: string[],
   removed: Set<string>,
-  total: number,
 ) {
   return (
     paths.length > 0 &&
-    paths.length <= Math.min(5, Math.max(1, Math.floor(total / 10))) &&
     (direction === "download" || paths.every((p) => removed.has(p)))
   );
 }

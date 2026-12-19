@@ -62,39 +62,6 @@ const transport: Transport = async (url, init) => {
   });
   return new Response(result.arrayBuffer, { status: result.status });
 };
-class Review extends Modal {
-  private accepted = false;
-  constructor(
-    app: App,
-    private title: string,
-    private items: string[],
-    private finish: (ok: boolean) => void,
-  ) {
-    super(app);
-  }
-  onOpen() {
-    this.titleEl.setText(this.title);
-    this.contentEl.createEl("p", {
-      text: "Only approve if you recognise all these changes. Other sync services must be off.",
-    });
-    const list = this.contentEl.createEl("ul");
-    for (const item of this.items) list.createEl("li", { text: item });
-    new Setting(this.contentEl)
-      .addButton((b) => b.setButtonText("Cancel").onClick(() => this.close()))
-      .addButton((b) =>
-        b
-          .setWarning()
-          .setButtonText("Confirm")
-          .onClick(() => {
-            this.accepted = true;
-            this.close();
-          }),
-      );
-  }
-  onClose() {
-    this.finish(this.accepted);
-  }
-}
 class Connect extends Modal {
   constructor(
     app: App,
@@ -170,7 +137,6 @@ export default class Diwan extends Plugin {
   again = false;
   timer?: number;
   status!: HTMLElement;
-  review?: Review;
   issues: string[] = [];
   pending: MissingNote[] = [];
   removed = new Set<string>();
@@ -293,20 +259,8 @@ export default class Diwan extends Plugin {
                     new Notice("Wait for sync to finish.");
                     return;
                   }
-                  const apply = () => {
-                    log.close();
-                    void this.run(true, { ...item, action });
-                  };
-                  if (action !== "delete") return apply();
-                  this.review = new Review(
-                    this.app,
-                    "Move to Recently Deleted on all devices?",
-                    [item.path],
-                    (ok) => {
-                      if (ok) apply();
-                    },
-                  );
-                  this.review.open();
+                  log.close();
+                  void this.run(true, { ...item, action });
                 }),
               );
             if (item.candidate) {
@@ -607,7 +561,6 @@ export default class Diwan extends Plugin {
   onunload() {
     this.stopped = true;
     window.clearTimeout(this.timer);
-    this.review?.close();
   }
   setup() {
     new Connect(
@@ -1169,30 +1122,8 @@ export default class Diwan extends Plugin {
             this.portableNames ? portableDisk(disk) : disk,
             store.state,
             store.save,
-            async (direction, paths) => {
-              if (this.stopped) return false;
-              if (
-                automatic(
-                  direction,
-                  paths,
-                  this.removed,
-                  store!.state.local.size,
-                )
-              )
-                return true;
-              if (!manual || decision) return false;
-              return new Promise<boolean>((resolve) => {
-                this.review = new Review(
-                  this.app,
-                  direction === "upload"
-                    ? "Send local deletions to other devices?"
-                    : "Move deleted files to local trash?",
-                  paths,
-                  resolve,
-                );
-                this.review.open();
-              });
-            },
+            async (direction, paths) =>
+              !this.stopped && automatic(direction, paths, this.removed),
             (done, total) =>
               this.updateStatus("Diwan · " + done + " / " + total),
             record,
@@ -1277,13 +1208,13 @@ export default class Diwan extends Plugin {
         ? "Diwan · " + this.issues.length + " to review"
         : "Diwan synced";
       this.updateStatus(label);
-      // Pending removals stay in the sync log until the user initiates review.
-      const warnings = manual
-        ? this.issues
-        : this.issues.filter((issue) => !issue.startsWith(pendingDeletion));
-      const message = warnings.join("\n");
-      if (manual || (message && this.lastWarning !== message))
-        new Notice(message || label, 10000);
+      // Missing files stay in the log, including during manual sync.
+      const message = this.issues
+        .filter((issue) => !issue.startsWith(pendingDeletion))
+        .join("\n");
+      if (message && (manual || this.lastWarning !== message))
+        new Notice(message, 10000);
+      else if (manual && !this.issues.length) new Notice(label);
       this.lastWarning = message;
     } catch (err) {
       const cause = err instanceof Error ? err.message : "Unavailable";

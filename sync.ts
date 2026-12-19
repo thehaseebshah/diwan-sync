@@ -106,7 +106,7 @@ export function rememberMove(
   if (from !== to) moves.set(from, to);
 }
 
-export const pendingDeletion = "Choose Sync now to review ";
+export const pendingDeletion = "Open the sync log to review ";
 
 export type MissingNote = {
   path: string;
@@ -379,7 +379,7 @@ export async function sync(
       approved.add(base.path);
     else requests.push(base.path);
   }
-  // Keep the batch limit for witnessed deletions. An unrelated missing file
+  // An unrelated missing file
   // must never grant or block permission for the rest.
   const witnessedPaths = new Set(
     requests.filter((path) => review.removed?.has(path)),
