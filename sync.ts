@@ -102,8 +102,9 @@ export function rememberMove(
 ) {
   for (const [source, destination] of moves)
     if (destination === from) moves.set(source, to);
-  moves.delete(to);
-  if (from !== to) moves.set(from, to);
+  // A previous occupant of the destination may itself have moved away.
+  if (moves.get(to) === to) moves.delete(to);
+  if (from !== to && !moves.has(from)) moves.set(from, to);
 }
 
 export const pendingDeletion = "Open the sync log to review ";
@@ -118,6 +119,7 @@ export type Decision = MissingNote & {
   action: "rename" | "separate" | "restore" | "delete";
 };
 export type ReviewOptions = {
+  beforeScan?: () => void;
   removed?: ReadonlySet<string>;
   pending?: MissingNote[];
   decision?: Decision;
@@ -198,6 +200,7 @@ export async function sync(
   await finish();
   await pull(client, remote, state, save);
   await save(state);
+  review.beforeScan?.();
   const files = new Map<string, string>();
   for (const path of disk.list()) {
     checkPath(path);
@@ -219,6 +222,86 @@ export async function sync(
   }
   for (const [file, heads] of state.heads)
     for (const h of heads) if (!h.deleted) claim(file, h.path);
+  // Free an occupied name before reusing it. Commit the outgoing move
+  // first so a suspended device can resume from a valid intermediate state.
+  if (moves?.size) {
+    const incoming = new Set<string>();
+    for (const b of state.local.values()) {
+      const target = moves.get(b.path);
+      if (target && !files.has(canonical(b.path))) incoming.add(target);
+    }
+    for (const [file, b] of state.local) {
+      const target = moves.get(b.path);
+      if (!target || !incoming.has(b.path) || !files.has(canonical(b.path)))
+        continue;
+      const key = canonical(target);
+      const heads = state.heads.get(file);
+      if (
+        files.get(key) !== target ||
+        owners.has(key) ||
+        collisions.has(file) ||
+        heads?.length !== 1 ||
+        heads[0]!.row.id !== b.revision ||
+        disk.tooLarge?.(target)
+      ) {
+        // While a dependency is blocked, never send its destination as new.
+        if (files.has(key)) claim(file, target);
+        collisions.add(file);
+        issues.add("Rename blocked: " + target);
+        continue;
+      }
+      await publish(file, b, target, await load(target));
+      owners.delete(canonical(b.path));
+      claim(file, target);
+      await pull(client, remote, state, save);
+      await save(state);
+      if (state.heads.get(file)?.length !== 1)
+        return ["Review competing revisions: " + target];
+      // Another device may have written while the first move was in flight.
+      for (const [id, heads] of state.heads)
+        for (const h of heads) if (!h.deleted) claim(id, h.path);
+    }
+  }
+  // The same sequence may arrive in one pull. Only move an unchanged
+  // local copy to an empty target before assigning the vacated path.
+  for (const [file, b] of state.local) {
+    const key = canonical(b.path),
+      owner = owners.get(key);
+    if (
+      !owner ||
+      owner === file ||
+      collisions.has(owner) ||
+      collisions.has(file)
+    )
+      continue;
+    const heads = state.heads.get(file),
+      head = heads?.[0];
+    if (
+      heads?.length !== 1 ||
+      !head ||
+      head.deleted ||
+      files.get(key) !== b.path ||
+      disk.tooLarge?.(head.path) ||
+      disk.tooLarge?.(b.path) ||
+      moves?.has(b.path)
+    )
+      continue;
+    const data = await disk.read(b.path);
+    if (!data || (await fingerprint(data)) !== b.hash) continue;
+    const incoming = await client.read(remote, head.row);
+    if (!incoming) throw Error("Expected file");
+    const next = await fingerprint(incoming);
+    const occupied = files.get(canonical(head.path));
+    if (
+      occupied &&
+      (occupied !== head.path ||
+        (await fingerprint(await load(occupied))) !== next)
+    )
+      continue;
+    await receive(file, head, b, b.hash, incoming, next);
+    files.delete(key);
+    files.set(canonical(head.path), head.path);
+  }
   const removals = [...state.local].filter(([file, base]) => {
     const heads = state.heads.get(file);
     return (
@@ -337,6 +420,15 @@ export async function sync(
       .map((candidate) => ({ candidate, hash })),
   );
   const held = new Set<string>();
+  // Without a rename event, a missing conflicted note and one new draft
+  // are ambiguous. Never create a second history behind the user's back.
+  if (
+    deletions.length === 1 &&
+    candidates.length === 1 &&
+    (state.heads.get(deletions[0]![0])?.length ?? 0) > 1 &&
+    !review.removed?.has(deletions[0]![1].path)
+  )
+    held.add(candidates[0]!.candidate);
   const restore = new Set<string>();
   const approved = new Set<string>();
   const decision = review.decision;
@@ -482,6 +574,16 @@ export async function sync(
     const data = path ? await load(path) : null;
     const hash = data ? await fingerprint(data) : null;
     if (heads.length > 1) {
+      // A move made during conflict still belongs to the same document.
+      // Advance just its known branch, keeping every other branch intact.
+      if (
+        base &&
+        path &&
+        data &&
+        renamed.get(file) === path &&
+        heads.some((h) => h.row.id === base.revision && !h.deleted)
+      )
+        await publish(file, base, path, data);
       conflicts.add(file);
       continue;
     }

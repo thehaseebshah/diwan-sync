@@ -100,20 +100,27 @@ export async function mergeSiblings(
     graph.set(row.id, row);
     if (graph.size > 1024) return;
   }
-  function chain(r: Row) {
+  // A previous merge has multiple parents. Follow all branches and
+  // require a single most recent common ancestor (no arbitrary tie).
+  function ancestors(r: Row) {
     const ids = new Set<string>();
-    while (!ids.has(r.id)) {
-      ids.add(r.id);
-      const parent =
-        r.parents.length === 1 ? graph.get(r.parents[0]!) : undefined;
-      if (!parent) break;
-      r = parent;
+    const pending = [r];
+    for (const row of pending) {
+      if (ids.has(row.id)) continue;
+      ids.add(row.id);
+      for (const id of row.parents) {
+        const parent = graph.get(id);
+        if (parent) pending.push(parent);
+      }
     }
     return ids;
   }
-  const other = chain(b);
-  const id = [...chain(a)].find((i) => other.has(i));
-  const base = id && graph.get(id);
+  const other = ancestors(b);
+  const common = new Set([...ancestors(a)].filter((id) => other.has(id)));
+  for (const id of [...common])
+    for (const parent of graph.get(id)?.parents ?? []) common.delete(parent);
+  if (common.size !== 1) return;
+  const base = graph.get([...common][0]!);
   if (!base) return;
   const [origin, first, second] = await Promise.all(
     [base, a, b].map((row) => client.metadata(row)),
@@ -125,21 +132,18 @@ export async function mergeSiblings(
     [origin, first, second].some((m) => !m.blocks || m.blocks.length > 32)
   )
     return;
-  // One side changed only the name. Keep the other side's bytes verbatim.
+  // Merge the path separately from non-overlapping content edits.
   if (first.path !== second.path) {
     const moved = first.path === origin.path ? second : first;
     const edited = moved === first ? second : first;
-    if (
-      edited.path !== origin.path ||
-      !/\.md$/i.test(moved.path) ||
-      JSON.stringify(moved.blocks) !== JSON.stringify(origin.blocks)
-    )
+    if (edited.path !== origin.path || !/\.md$/i.test(moved.path)) return;
+    path = moved.path;
+    if (JSON.stringify(moved.blocks) === JSON.stringify(origin.blocks)) {
+      const data = await client.read(remote, edited === first ? a : b);
+      if (data) return { path, data };
       return;
-    const data = await client.read(remote, edited === first ? a : b);
-    if (data) return { path: moved.path, data };
-    return;
+    }
   }
-  if (origin.path !== path) return;
   const original = await client.read(remote, base),
     left = await client.read(remote, a),
     right = await client.read(remote, b);

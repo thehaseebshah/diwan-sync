@@ -1141,6 +1141,11 @@ export default class Diwan extends Plugin {
           if (manual && !decision) store.stamps.clear();
           const disk = this.disk(store.stamps);
           const pending: MissingNote[] = [];
+          // A scan acknowledges only moves captured at its start. Later
+          // Obsidian events must remain queued for the next pass.
+          const captured = new Map<string, string>();
+          const sources = new Map<string, string>();
+          const local = store.state.local;
           this.issues = await sync(
             client,
             api,
@@ -1152,8 +1157,14 @@ export default class Diwan extends Plugin {
             (done, total) =>
               this.updateStatus("Diwan · " + done + " / " + total),
             record,
-            this.moves,
+            captured,
             {
+              beforeScan: () => {
+                for (const [from, to] of this.moves) captured.set(from, to);
+                if (captured.size)
+                  for (const [id, base] of local)
+                    if (captured.has(base.path)) sources.set(base.path, id);
+              },
               removed: this.removed,
               pending,
               decision,
@@ -1179,8 +1190,15 @@ export default class Diwan extends Plugin {
             const tracked = new Set(
               [...store.state.local.values()].map((b) => b.path),
             );
-            for (const source of this.moves.keys())
-              if (!tracked.has(source)) this.moves.delete(source);
+            for (const [source, target] of captured) {
+              if (this.moves.get(source) !== target) continue;
+              const file = sources.get(source);
+              if (
+                !tracked.has(source) ||
+                (file && store.state.local.get(file)?.path === target)
+              )
+                this.moves.delete(source);
+            }
             this.saveMoves();
             for (const path of this.removed)
               if (
